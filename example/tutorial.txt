@@ -1,0 +1,20 @@
+# ワークスペースへ移動
+cd /tmp
+
+# ディレクトリの内容を確認
+ls -la
+
+# 現在のユーザーを確認
+whoami
+
+# ホスト名を確認
+hostname
+
+# ディスク使用量を確認
+df -h
+
+# メモリ使用量を確認
+free -m
+
+# 作業完了
+echo "Migration completed successfully"

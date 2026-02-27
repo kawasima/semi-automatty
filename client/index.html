@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>semi-automatty</title>
+  <link rel="stylesheet" href="./src/styles/main.css">
+</head>
+<body>
+  <header id="app-header">
+    <div class="header-left">
+      <button id="btn-back" type="button" class="hidden">&larr;</button>
+      <h1 id="header-title">semi-automatty</h1>
+    </div>
+    <div class="header-right">
+      <button id="btn-hand-toggle" type="button" title="Toggle Hand Gesture">Hand</button>
+      <button id="btn-tts-toggle" type="button" title="Toggle TTS">TTS</button>
+      <button id="btn-new-list" type="button">New</button>
+      <button id="btn-edit-list" type="button" class="hidden">Edit</button>
+      <button id="btn-save-list" type="button" class="hidden">Save</button>
+      <button id="btn-cancel-edit" type="button" class="hidden">Cancel</button>
+      <button id="btn-run" type="button" class="hidden">Run</button>
+      <button id="btn-abort" type="button" class="hidden">Abort</button>
+      <button id="btn-finish" type="button" class="hidden">Finish</button>
+    </div>
+  </header>
+
+  <!-- Screen: List management -->
+  <main id="list-screen">
+    <div id="lists-view">
+      <div id="lists-container"></div>
+    </div>
+    <div id="detail-view" class="hidden">
+      <div id="detail-command-list"></div>
+      <textarea id="detail-editor" class="hidden" spellcheck="false" placeholder="# Comment&#10;command1&#10;command2"></textarea>
+    </div>
+  </main>
+
+  <!-- Screen: Execution (3-column) -->
+  <main id="execution-screen" class="hidden">
+    <aside id="command-panel">
+      <div class="panel-header">
+        <h2>Commands</h2>
+      </div>
+      <div id="command-list"></div>
+    </aside>
+
+    <section id="terminal-section">
+      <div id="terminal-container"></div>
+      <div id="confirm-bar" class="hidden">
+        <div id="confirm-comments"></div>
+        <div id="confirm-command"></div>
+        <div id="confirm-password-input" class="hidden">
+          <input type="password" id="password-field" placeholder="Enter password..." />
+        </div>
+        <div class="confirm-buttons">
+          <button id="btn-confirm" type="button">OK (Enter)</button>
+          <button id="btn-skip" type="button">Skip (S)</button>
+        </div>
+      </div>
+    </section>
+
+    <aside id="log-panel">
+      <div class="panel-header">
+        <h2>Log</h2>
+        <button id="btn-download-log" type="button" disabled>Download</button>
+      </div>
+      <div id="log-list"></div>
+    </aside>
+  </main>
+
+  <!-- Connection Select Dialog -->
+  <dialog id="connection-select-dialog">
+    <h2>Select Connection</h2>
+    <div id="connection-list-container"></div>
+    <div class="form-actions">
+      <button type="button" id="btn-local-shell">Local Shell</button>
+      <button type="button" id="btn-new-connection">New Connection</button>
+      <button type="button" id="btn-cancel-select">Cancel</button>
+    </div>
+  </dialog>
+
+  <!-- Connection Edit Dialog -->
+  <dialog id="connection-edit-dialog">
+    <h2 id="connection-edit-title">New Connection</h2>
+    <div class="form-group">
+      <label for="conn-name">Name</label>
+      <input type="text" id="conn-name" required placeholder="production-server" />
+    </div>
+    <div class="form-group">
+      <label>Type</label>
+      <div class="radio-group">
+        <label><input type="radio" name="conn-type" value="ssh" checked /> SSH</label>
+        <label><input type="radio" name="conn-type" value="local" /> Local Shell</label>
+      </div>
+    </div>
+    <div id="conn-ssh-fields">
+      <div class="form-group">
+        <label for="conn-host">Host</label>
+        <input type="text" id="conn-host" placeholder="example.com" />
+      </div>
+      <div class="form-group">
+        <label for="conn-port">Port</label>
+        <input type="number" id="conn-port" value="22" min="1" max="65535" />
+      </div>
+      <div class="form-group">
+        <label for="conn-username">Username</label>
+        <input type="text" id="conn-username" />
+      </div>
+      <div class="form-group">
+        <label>Authentication</label>
+        <div class="radio-group">
+          <label><input type="radio" name="conn-auth-method" value="password" checked /> Password</label>
+          <label><input type="radio" name="conn-auth-method" value="privateKey" /> Private Key</label>
+        </div>
+      </div>
+      <div class="form-group hidden" id="conn-key-group">
+        <label for="conn-key">Private Key</label>
+        <textarea id="conn-key" rows="4" placeholder="Paste private key content..."></textarea>
+      </div>
+    </div>
+    <div id="conn-local-fields" class="hidden">
+      <div class="form-group">
+        <label for="conn-shell-path">Shell Path (optional)</label>
+        <input type="text" id="conn-shell-path" placeholder="/bin/bash" />
+      </div>
+      <div class="form-group">
+        <label for="conn-working-dir">Working Directory (optional)</label>
+        <input type="text" id="conn-working-dir" placeholder="~" />
+      </div>
+    </div>
+    <div class="form-group">
+      <label for="conn-prompt-pattern">Prompt Pattern (regex, optional)</label>
+      <input type="text" id="conn-prompt-pattern" placeholder="[$#>%]\s*$" />
+    </div>
+    <div class="form-group">
+      <label>Terminal Skin</label>
+      <div class="radio-group">
+        <label><input type="radio" name="conn-skin" value="" checked /> None</label>
+        <label><input type="radio" name="conn-skin" value="caution" /> Caution</label>
+      </div>
+    </div>
+    <div class="form-actions">
+      <button type="button" id="btn-cancel-conn-edit">Cancel</button>
+      <button type="button" id="btn-save-connection">Save</button>
+    </div>
+  </dialog>
+
+  <!-- Password Dialog (shown when connecting with password auth) -->
+  <dialog id="password-dialog">
+    <h2>Enter Password</h2>
+    <div class="form-group">
+      <label for="connect-password">Password</label>
+      <input type="password" id="connect-password" />
+    </div>
+    <div class="form-actions">
+      <button type="button" id="btn-cancel-password">Cancel</button>
+      <button type="button" id="btn-submit-password">Connect</button>
+    </div>
+  </dialog>
+
+  <!-- New Command List Dialog (name only) -->
+  <dialog id="editor-dialog">
+    <h2 id="editor-title">New Command List</h2>
+    <div class="form-group">
+      <label for="editor-name">Name</label>
+      <input type="text" id="editor-name" required placeholder="migration-step1" />
+    </div>
+    <div class="form-actions">
+      <button type="button" id="btn-editor-cancel">Cancel</button>
+      <button type="button" id="btn-editor-save">Create</button>
+    </div>
+  </dialog>
+
+  <!-- Mascot -->
+  <div id="mascot" class="hidden">
+    <div id="mascot-bubble" class="hidden"></div>
+    <div id="mascot-sprite"></div>
+  </div>
+
+  <script type="module" src="./src/main.ts"></script>
+</body>
+</html>

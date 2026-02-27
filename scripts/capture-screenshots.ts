@@ -1,0 +1,171 @@
+import { chromium } from 'playwright';
+import { mkdirSync } from 'fs';
+import { resolve } from 'path';
+
+const BASE_URL = process.env.BASE_URL ?? 'http://localhost:5173';
+const API_URL = process.env.API_URL ?? 'http://localhost:5173';
+const OUT_DIR = resolve(import.meta.dirname, '../docs/screenshots');
+
+interface CommandList {
+  id: number;
+  name: string;
+  content: string;
+}
+
+interface Connection {
+  id: number;
+  name: string;
+}
+
+async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${API_URL}${path}`, {
+    method,
+    headers: body ? { 'Content-Type': 'application/json' } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error(`API ${method} ${path}: ${res.status}`);
+  if (res.status === 204) return undefined as T;
+  return res.json() as T;
+}
+
+async function main(): Promise<void> {
+  mkdirSync(OUT_DIR, { recursive: true });
+
+  // --- Seed test data ---
+  const list1 = await api<CommandList>('POST', '/api/command-lists', {
+    name: 'DB Migration - production',
+    content: [
+      '# Stop application',
+      'systemctl stop myapp',
+      '',
+      '# Run database migration',
+      'cd /opt/myapp && ./migrate.sh',
+      '',
+      '# Verify migration',
+      'psql -U myapp -d production -c "SELECT version FROM schema_info;"',
+      '',
+      '# Restart application',
+      'systemctl start myapp',
+      'systemctl status myapp',
+    ].join('\n'),
+  });
+
+  const list2 = await api<CommandList>('POST', '/api/command-lists', {
+    name: 'Server Setup - staging',
+    content: [
+      '# Install dependencies',
+      'apt-get update && apt-get install -y nginx postgresql',
+      '',
+      '# Configure nginx',
+      'cp /opt/config/nginx.conf /etc/nginx/sites-available/myapp',
+      'ln -sf /etc/nginx/sites-available/myapp /etc/nginx/sites-enabled/',
+      'nginx -t',
+      'systemctl reload nginx',
+    ].join('\n'),
+  });
+
+  const conn = await api<Connection>('POST', '/api/connections', {
+    name: 'production-server',
+    connectionType: 'ssh',
+    host: '192.168.1.100',
+    port: 22,
+    username: 'deploy',
+    authMethod: 'password',
+  });
+
+  const localConn = await api<Connection>('POST', '/api/connections', {
+    name: 'Local Shell',
+    connectionType: 'local',
+  });
+
+  console.log('Test data created');
+
+  // --- Launch browser ---
+  const browser = await chromium.launch();
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 800 },
+    deviceScaleFactor: 2,
+  });
+  const page = await context.newPage();
+
+  const screenshot = async (name: string) => {
+    const path = `${OUT_DIR}/${name}.png`;
+    await page.screenshot({ path });
+    console.log(`  Captured: ${path}`);
+  };
+
+  try {
+    // 1. List screen
+    console.log('1. Capturing list screen...');
+    await page.goto(BASE_URL);
+    await page.waitForSelector('.lists-panel-row');
+    await screenshot('01-list-screen');
+
+    // 2. Detail screen (command preview)
+    console.log('2. Capturing detail screen...');
+    await page.locator('.list-info', { hasText: 'DB Migration' }).click();
+    await page.waitForSelector('#detail-command-list .cmd-item');
+    await screenshot('02-detail-screen');
+
+    // 3. Edit screen
+    console.log('3. Capturing edit screen...');
+    await page.click('#btn-edit-list');
+    await page.waitForSelector('#detail-editor:not(.hidden)');
+    await screenshot('03-edit-screen');
+
+    // Exit edit mode and go back to detail
+    await page.click('#btn-cancel-edit');
+    await page.waitForSelector('#detail-command-list:not(.hidden)');
+
+    // 4. Connection select dialog
+    console.log('4. Capturing connection select dialog...');
+    await page.click('#btn-run');
+    await page.waitForSelector('#connection-select-dialog[open]');
+    await screenshot('04-connection-select-dialog');
+
+    // 5. Connection edit dialog
+    console.log('5. Capturing connection edit dialog...');
+    await page.click('#btn-new-connection');
+    await page.waitForSelector('#connection-edit-dialog[open]');
+    await screenshot('05-connection-edit-dialog');
+
+    // Close the edit dialog
+    await page.click('#btn-cancel-conn-edit');
+    await page.waitForSelector('#connection-select-dialog[open]');
+
+    // 6. Execution screen (local shell)
+    console.log('6. Capturing execution screen...');
+    await page.click('#btn-local-shell');
+    await page.waitForSelector('#execution-screen:not(.hidden)');
+    // Wait for the confirm bar to appear (shell prompt detected + first command typed)
+    await page.waitForSelector('#confirm-bar:not(.hidden)', { timeout: 15000 });
+    await screenshot('06-execution-screen');
+
+    // Finish execution to clean up
+    // The session might still be running; abort first
+    try {
+      page.once('dialog', (d) => d.accept());
+      await page.click('#btn-abort');
+      await page.waitForSelector('#btn-finish:not(.hidden)', { timeout: 3000 });
+      await page.click('#btn-finish');
+    } catch {
+      // If abort/finish fails, that's ok for screenshots
+    }
+
+    console.log('\nAll screenshots captured in docs/screenshots/');
+  } finally {
+    // --- Cleanup test data ---
+    await api('DELETE', `/api/command-lists/${list1.id}`);
+    await api('DELETE', `/api/command-lists/${list2.id}`);
+    await api('DELETE', `/api/connections/${conn.id}`);
+    await api('DELETE', `/api/connections/${localConn.id}`);
+    console.log('Test data cleaned up');
+
+    await browser.close();
+  }
+}
+
+main().catch((err) => {
+  console.error('Error:', err);
+  process.exit(1);
+});
