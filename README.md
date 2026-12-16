@@ -12,7 +12,7 @@
 - **プロンプト検出** -- シェルプロンプトを検出して次のコマンドへ自動遷移
 - **操作ログ** -- 実行したコマンドと出力をリアルタイムで記録
 - **TTS読み上げ** -- 確認待ちのコマンドを音声で読み上げ
-- **ハンドジェスチャー** -- カメラに向かってサムズアップでコマンドを確認（MediaPipe Hand Landmarker）
+- **ハンドジェスチャー** -- カメラに向かってサムズアップでコマンドを確認（MediaPipe Gesture Recognizer）。確認待ちのコマンドが表示されてから一度手を下ろし、サムズアップを0.5秒保つと実行します。上げたままの手で次のコマンドが実行されることはありません
 
 ## スクリーンショット
 
@@ -81,20 +81,22 @@ systemctl status myapp
 
 ### 前提条件
 
-- Node.js 20+
+- Node.js 24.18 以上の 24.x、または 26.3 以上の 26.x（開発の標準は `.node-version` の 26）
+- npm 11.16 以上（上記の Node.js に同梱されています）
+
+`.npmrc` で `engine-strict` を有効にしているので、対応外の Node.js / npm ではインストールの時点でエラーになります。
 
 ### インストール
 
 ```bash
 git clone <repository-url>
 cd semi-automatty
-
-# 依存パッケージのインストール
-npm install
-cd server && npm install
-cd ../client && npm install
-cd ..
+npm ci
 ```
+
+ルート・`client`・`server` は npm workspaces で1つにまとめてあり、ルートでの `npm ci` だけで全部入ります。インストールの最後に、better-sqlite3 と node-pty が実際に動くかを確認します（`npm run check:runtime` で単体実行もできます）。同じ確認はサーバー起動時にも行います。
+
+依存パッケージのインストールスクリプトは、ルートの `package.json` の `allowScripts` に書いたものだけが実行されます（`.npmrc` の `strict-allow-scripts`）。インストールスクリプトを持つ依存を新たに追加すると `npm ci` が失敗するので、`npm install-scripts approve <pkg>` か `npm install-scripts deny <pkg>` で扱いを決めてください。
 
 ### 開発サーバーの起動
 
@@ -104,11 +106,39 @@ npm run dev
 
 サーバー（Express + WebSocket）とクライアント（Vite）が同時に起動します。ブラウザで http://localhost:5173 を開いてください。
 
-### ビルド
+### ビルドと本番起動
 
 ```bash
 npm run build
+npm start
 ```
+
+ビルド済みのクライアントをサーバーが配信します。http://127.0.0.1:3000 を開いてください。
+
+### 環境変数
+
+| 変数 | 既定値 | 内容 |
+|---|---|---|
+| `PORT` | `3000` | サーバーのポート。`npm run dev` では Vite のプロキシ先も同じ値になります |
+| `HOST` | `127.0.0.1` | サーバーの待ち受けアドレス |
+| `SEMI_AUTOMATTY_DATA_DIR` | `<リポジトリ>/data` | SQLite DB の置き場所。SSH 秘密鍵を平文で含むことがあります |
+| `SEMI_AUTOMATTY_CLIENT_DIST` | `<リポジトリ>/client/dist` | 配信するクライアントのビルド |
+
+### 対応ブラウザ
+
+Chrome / Edge 111 以上、Firefox 114 以上、Safari 16.4 以上。`client/vite.config.ts` の `build.target` と揃えています。ハンドジェスチャーには WebAssembly とカメラが必要です。
+
+### テスト
+
+```bash
+npm run typecheck   # 型チェック
+npm test            # 単体テストと結合テスト（実 PTY、プロセス内 SSH サーバー）
+npm run test:e2e    # 本番ビルドをブラウザで操作する E2E テスト
+```
+
+E2E テストの初回は `npx playwright install chromium` でブラウザを入れてください。どのテストも一時ディレクトリの DB を使うので、`data/` の DB には触れません。ハンドジェスチャーの E2E は、MediaPipe のテスト画像から作った動画を Chromium の仮想カメラに流して、承認されるべき手形と、されてはいけない手形の両方を確かめます。
+
+GitHub Actions では、ubuntu と macOS、Node.js 24.18.0 と 26 の組み合わせで、`node_modules` のない状態から上記をすべて実行します。
 
 ## アーキテクチャ
 
@@ -116,12 +146,16 @@ npm run build
 client/          Viteベースのフロントエンド（Vanilla TypeScript）
   src/
     main.ts        メインUI・WebSocket通信
-    hand-gesture.ts  ハンドジェスチャー検出（MediaPipe）
+    hand-gesture.ts  ハンドジェスチャー検出（MediaPipe Gesture Recognizer）
+    approval-gate.ts ジェスチャーを承認とみなすタイミングの判定
     tts.ts         TTS読み上げ
     styles/        CSS
 
 server/          Express + WebSocketバックエンド
   src/
+    index.ts            起動処理
+    config.ts           パス・ポートなど設定の解決
+    runtime-check.ts    ネイティブモジュールの動作確認
     server.ts           HTTPサーバー・REST API
     ws-handler.ts       WebSocket接続管理
     command-orchestrator.ts  コマンド実行制御
@@ -134,6 +168,8 @@ server/          Express + WebSocketバックエンド
 shared/          クライアント・サーバー共有型定義
   types.ts       データ型
   protocol.ts    WebSocketメッセージ型
+
+e2e/             Playwright による E2E テスト
 ```
 
 ### 通信フロー

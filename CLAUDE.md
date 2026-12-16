@@ -8,30 +8,34 @@ A web application for semi-automated command execution following runbooks.
 client/          Frontend (Vite + Vanilla TypeScript)
 server/          Backend (Express + WebSocket + node-pty + ssh2)
 shared/          Shared type definitions (types.ts, protocol.ts)
+e2e/             Playwright end-to-end tests
 scripts/         Utility scripts
 data/            SQLite DB files (gitignored)
 ```
 
-Monorepo layout. `client/` and `server/` each have their own `package.json`. `shared/` is referenced via TypeScript path aliases.
+npm workspaces: the root `package.json` lists `client` and `server`. There is one `package-lock.json` and one `.npmrc`, at the root. Install with `npm ci` at the root only. `shared/` is referenced via relative imports.
+
+## Runtime Contract
+
+- Node.js `^24.18.0 || ^26.3.0`, npm `>=11.16.0` (root `engines`; `.node-version` is 26). `.npmrc` sets `engine-strict` and `strict-allow-scripts`.
+- Install scripts run only for packages allowed in root `allowScripts` (npm ignores the field in workspaces). A new dependency with an install script makes `npm ci` fail until it is approved or denied.
+- `server/src/runtime-check.ts` loads better-sqlite3 and spawns a PTY; it runs after install and at server startup.
+- All paths, ports and the data directory come from `server/src/config.ts` (`PORT`, `HOST`, `SEMI_AUTOMATTY_DATA_DIR`, `SEMI_AUTOMATTY_CLIENT_DIST`). Do not build paths from `__dirname` elsewhere: it differs between `src/` (tsx) and `dist/server/src/` (tsc).
 
 ## Development Commands
 
 ```bash
+npm ci                # Install (root only)
 npm run dev           # Start server (:3000) + client (:5173) concurrently
 npm run build         # Build client then server
-npm run screenshots   # Capture screenshots with Playwright (requires npm run dev running)
+npm start             # Run the production build
+npm run typecheck     # Type-check everything
+npm test              # Unit + integration tests (real PTY, in-process SSH server)
+npm run test:e2e      # Build, then Playwright E2E against `npm start`
+npm run screenshots   # Capture README screenshots (starts its own server)
 ```
 
-Server only: `cd server && npm run dev`
-Client only: `cd client && npm run dev`
-
-## Tech Stack
-
-- **TypeScript** -- `strict: true`, ESM (`"type": "module"`), target ES2022
-- **Server**: Express 5, ws, node-pty, ssh2, better-sqlite3
-- **Client**: Vite, ghostty-web (terminal), @mediapipe/tasks-vision (hand gesture)
-- **DB**: SQLite (WAL mode), `data/semi-automatty.db`
-- **Protocol**: REST API (`/api/*`) + 2 WebSockets (`/ws/terminal`, `/ws/control`)
+Tests never use `data/`: unit/integration tests and E2E use temporary data directories.
 
 ## Coding Conventions
 
@@ -51,7 +55,10 @@ Client only: `cd client && npm run dev`
 | `server/src/ssh-manager.ts` | SSH connection management |
 | `server/src/db.ts` | SQLite CRUD |
 | `client/src/main.ts` | Main UI, WebSocket communication, screen navigation |
-| `client/src/hand-gesture.ts` | MediaPipe hand gesture detection |
+| `client/src/hand-gesture.ts` | MediaPipe gesture recognition (thumbs-up) |
+| `client/src/approval-gate.ts` | When a recognized gesture becomes an approval |
+| `server/src/config.ts` | Paths, port and data directory |
+| `server/src/runtime-check.ts` | Native module self-check |
 | `shared/types.ts` | Data type definitions |
 | `shared/protocol.ts` | WebSocket message type definitions |
 
@@ -67,5 +74,5 @@ empty lines (ignored)
 ## Notes
 
 - `data/` may contain SSH private keys stored in plaintext. Gitignored but handle with care.
-- Single-session design (only one shell session at a time)
+- Single-session design (only one shell session at a time). A session belongs to the control WebSocket that created it; a new connect replaces it and closing that socket ends it
 - During development, Vite proxies API and WebSocket requests to server (:3000)
