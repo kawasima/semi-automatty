@@ -25,6 +25,18 @@ test('OK approves a command and Skip skips one', async ({ page, request }) => {
 });
 
 test('Enter approves a command and S skips one', async ({ page, request }) => {
+  // The terminal has focus after a confirmation. A shortcut must not also be
+  // sent to the shell as terminal input, or the late "\r" runs the next
+  // command and an "s" is typed in front of it.
+  const terminalInput: string[] = [];
+  page.on('websocket', (ws) => {
+    if (new URL(ws.url()).pathname.endsWith('/terminal')) {
+      ws.on('framesent', (frame) => {
+        const text = String(frame.payload);
+        if (!text.startsWith('{')) terminalInput.push(text);
+      });
+    }
+  });
   const connection = await createLocalConnection(request);
   const list = await createList(request, COMMANDS);
   await runList(page, list, connection);
@@ -39,6 +51,7 @@ test('Enter approves a command and S skips one', async ({ page, request }) => {
   await expect(commandItem(page, 'echo skipped-')).toHaveClass(/status-skipped/);
   await expect(page.locator('#btn-finish')).toBeVisible();
   await expect(logList(page)).not.toContainText('skipped-2');
+  expect(terminalInput).toEqual([]);
 });
 
 test('Abort stops before the command runs', async ({ page, request }) => {

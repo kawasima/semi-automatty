@@ -1100,8 +1100,13 @@ function setupEventListeners(): void {
     URL.revokeObjectURL(url);
   });
 
-  // Keyboard shortcuts
-  document.addEventListener('keydown', (e) => {
+  // Keyboard shortcuts. While a confirmation is pending, Enter, S and Escape
+  // mean confirm, skip and abort, and nothing else: the listener runs in the
+  // capture phase and stops the event, so the terminal (which has focus after
+  // every confirmation) does not also send the key to the shell. Otherwise one
+  // keystroke would reach the server twice, and a late "\r" from the terminal
+  // would run the next command, or an "s" would be typed in front of it.
+  window.addEventListener('keydown', (e) => {
     const active = document.activeElement;
     if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
       if (e.key === 'Enter' && active === passwordField && isWaitingForConfirm && isPasswordPrompt) {
@@ -1111,19 +1116,17 @@ function setupEventListeners(): void {
       return;
     }
 
-    if (isWaitingForConfirm) {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        btnConfirm.click();
-      } else if (e.key === 's' || e.key === 'S') {
-        e.preventDefault();
-        btnSkip.click();
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        btnAbort.click();
-      }
-    }
-  });
+    if (!isWaitingForConfirm || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    const action =
+      e.key === 'Enter' ? btnConfirm :
+      e.key === 's' || e.key === 'S' ? btnSkip :
+      e.key === 'Escape' ? btnAbort :
+      null;
+    if (!action) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    action.click();
+  }, { capture: true });
 }
 
 // Bootstrap
