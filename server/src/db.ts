@@ -235,8 +235,14 @@ export function updateConnection(id: number, input: ConnectionInput): StoredConn
   return getConnection(id);
 }
 
-export function setHostKey(id: number, fingerprint: string): void {
-  db.prepare('UPDATE connections SET host_key = ? WHERE id = ?').run(fingerprint, id);
+/**
+ * Trusts a host key for the address it was seen at. Returns false when the
+ * connection no longer has that address (edited or deleted since): the key
+ * says nothing about the new one.
+ */
+export function setHostKey(at: { id: number; host: string; port: number }, fingerprint: string): boolean {
+  return db.prepare('UPDATE connections SET host_key = ? WHERE id = ? AND host = ? AND port = ?')
+    .run(fingerprint, at.id, at.host, at.port).changes > 0;
 }
 
 export function deleteConnection(id: number): boolean {

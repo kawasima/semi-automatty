@@ -131,6 +131,7 @@ export function clientMessage(text: string): ClientMessage {
   }
 }
 
+/** Host names the server answers to: it listens on loopback only (see config.ts). */
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 /**
@@ -139,14 +140,14 @@ const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
  * to localhost, so two headers are checked on every request (HTTP and the
  * WebSocket upgrade):
  *
- * - Host must name this machine (or the address the server was told to bind).
- *   A DNS-rebinding page reaches the server under its own host name.
+ * - Host must name this machine's loopback interface. A DNS-rebinding page
+ *   reaches the server under its own host name.
  * - Origin, when present, must be the server's own origin. Browsers send it
  *   on every cross-site request and on every WebSocket handshake, so a page
  *   from another site cannot use the API or open a session. Requests without
  *   it come from programs, not from another site's page.
  */
-export function isOwnOrigin(req: IncomingMessage, boundHost: string): boolean {
+export function isOwnOrigin(req: IncomingMessage): boolean {
   const host = req.headers.host;
   if (!host) return false;
   let hostname: string;
@@ -155,7 +156,7 @@ export function isOwnOrigin(req: IncomingMessage, boundHost: string): boolean {
   } catch {
     return false;
   }
-  if (!LOOPBACK.has(hostname) && hostname !== boundHost) return false;
+  if (!LOOPBACK.has(hostname)) return false;
   const origin = req.headers.origin;
   return origin === undefined || origin === `http://${host}`;
 }

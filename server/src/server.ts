@@ -14,14 +14,14 @@ function found<T>(value: T | undefined): T {
   return value;
 }
 
-export function createApp(options: { clientDistDir: string; host: string }): express.Express {
+export function createApp(options: { clientDistDir: string }): express.Express {
   const app = express();
   app.disable('x-powered-by');
 
   // Requests from another site's page, or under another host name (DNS
   // rebinding), get nothing: not the API, not the page.
   app.use((req, res, next) => {
-    if (isOwnOrigin(req, options.host)) return next();
+    if (isOwnOrigin(req)) return next();
     res.status(403).json({ error: 'forbidden origin' });
   });
 

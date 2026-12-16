@@ -8,10 +8,10 @@ import { initDB } from './db.js';
 export function serve(config: ServerConfig): void {
   initDB(config.dataDir);
 
-  const app = createApp({ clientDistDir: config.clientDistDir, host: config.host });
+  const app = createApp({ clientDistDir: config.clientDistDir });
   const httpServer = http.createServer(app);
 
-  setupWebSocket(httpServer, { host: config.host });
+  setupWebSocket(httpServer);
 
   httpServer.listen(config.port, config.host, () => {
     const address = httpServer.address();

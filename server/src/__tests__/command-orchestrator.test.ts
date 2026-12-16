@@ -338,6 +338,50 @@ describe('CommandOrchestrator', () => {
       expect(t.shell.typed().at(-1)).toBe('echo after');
     });
 
+    describe('when the command stops asking before the password is answered', () => {
+      it('withdraws the request and goes on with the command once the prompt returns', () => {
+        const t = started(LIST);
+        const prompt = asked(t);
+        t.output('\r\nsudo: timed out reading password\r\n$ ');
+        expect(t.of('decision-withdrawn')).toEqual([expect.objectContaining({ step: prompt.step })]);
+        expect(t.of('command-complete')[0]).toMatchObject({ index: 0, outcome: { basis: 'shell-prompt' } });
+        expect(t.lastState().commands[2].status).toBe('skipped');
+
+        t.orchestrator.confirmPassword(prompt.step, 'secret');
+        expect(t.shell.sent()).toEqual(['']);
+        expect(t.of('error').at(-1)!.message).toMatch(new RegExp(`step ${prompt.step}`));
+        expect(t.shell.typed().at(-1)).toBe('echo after');
+      });
+
+      it('withdraws the request while the command is still printing, and asks again if it asks again', () => {
+        const t = started(LIST);
+        const first = asked(t);
+        t.output('\r\nSorry, try again.\r\n');
+        expect(t.of('decision-withdrawn')).toHaveLength(1);
+        expect(t.orchestrator.acceptsTerminalInput()).toBe(true);
+        expect(t.lastState().commands[2].status).toBe('pending');
+        t.output('[sudo] password for operator: ');
+        const second = t.of('prompt-password')[1];
+        expect(second.step).not.toBe(first.step);
+        t.orchestrator.confirmPassword(first.step, 'stale');
+        t.orchestrator.confirmPassword(second.step, 'secret');
+        expect(t.shell.sent()).toEqual(['', 'secret']);
+      });
+
+      it('does not send an answer that arrives after new output, before it went quiet', () => {
+        const t = started(LIST);
+        const prompt = asked(t);
+        t.shell.write.mockClear();
+        t.detector.push('\r\nsudo: timed out reading password\r\n$ '); // not quiet yet
+        t.orchestrator.confirmPassword(prompt.step, 'secret');
+        expect(t.shell.sent()).toEqual([]);
+        expect(t.of('decision-withdrawn')).toHaveLength(1);
+        vi.advanceTimersByTime(QUIET_MS);
+        expect(t.of('command-complete')[0].index).toBe(0);
+        expect(t.shell.sent()).toEqual([]);
+      });
+    });
+
     it('skipping the password sends nothing and keeps watching the command', () => {
       const t = started(LIST);
       t.orchestrator.skip(asked(t).step);

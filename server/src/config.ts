@@ -37,6 +37,13 @@ export interface ServerConfig {
   clientDistDir: string;
 }
 
+/**
+ * The server has no user authentication: whoever reaches it can run commands
+ * on the shells it opens. Its only boundary is that it listens on this
+ * machine's loopback interface, so HOST may name nothing else.
+ */
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const repoRoot = path.dirname(findServerPackageRoot());
   // Digits only: parseInt would accept "3000abc" or "3e3".
@@ -45,8 +52,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   if (!(port >= 0 && port <= 65535)) {
     throw new Error(`Invalid PORT: ${env.PORT}`);
   }
+  const host = env.HOST ?? '127.0.0.1';
+  if (!LOOPBACK_HOSTS.has(host)) {
+    throw new Error(`Invalid HOST: ${host}. The server has no user authentication and listens only on loopback (${[...LOOPBACK_HOSTS].join(', ')})`);
+  }
   return {
-    host: env.HOST ?? '127.0.0.1',
+    host,
     port,
     dataDir: path.resolve(env.SEMI_AUTOMATTY_DATA_DIR ?? path.join(repoRoot, 'data')),
     clientDistDir: path.resolve(env.SEMI_AUTOMATTY_CLIENT_DIST ?? path.join(repoRoot, 'client', 'dist')),

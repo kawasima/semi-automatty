@@ -37,7 +37,7 @@ test('runs a command over SSH after password entry and host key confirmation', a
   await expect(commandItem(page, 'echo remote-')).toHaveClass(/status-completed/);
   await expect(logList(page)).toContainText('remote-42');
   await expect(page.locator('#btn-finish')).toBeVisible();
-  expect(questions).toEqual([expect.stringMatching(/^First connection to this host\.[\s\S]*SHA256:/)]);
+  expect(questions).toEqual([expect.stringMatching(new RegExp(`^First connection to 127\\.0\\.0\\.1:${sshd.port}\\.[\\s\\S]*SHA256:`))]);
 });
 
 test('connects once with the password entered after an earlier dialog was dismissed', async ({ page, request }) => {
@@ -91,7 +91,10 @@ test('Abort while connecting cancels the connection; the run never starts', asyn
     await runList(page, list, connection);
     await page.fill('#connect-password', slow.password);
     await page.click('#btn-submit-password');
-    await expect.poll(() => slow.events.some((e) => e.startsWith('auth:'))).toBe(false);
+    // Once the host key is trusted (its dialog closed), authentication takes
+    // 1.5 s: Abort lands inside it. A click while a dialog is open can be lost.
+    await expect(logList(page)).toContainText('Trusted host key');
+    expect(slow.events).not.toContain('auth:password:ok');
     await page.click('#btn-abort');
     await expect(logList(page)).toContainText('Session ended: Connection cancelled');
     await expect(page.locator('#btn-finish')).toBeVisible();

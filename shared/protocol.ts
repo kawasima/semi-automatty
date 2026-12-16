@@ -45,9 +45,11 @@ export type ServerMessage =
   /**
    * The SSH host presented a key other than the one trusted for this
    * connection (`known` is null on the first connection). The connection
-   * waits for `trust-host-key` or `disconnect`.
+   * waits for `trust-host-key` or `disconnect`. Trust is stored for `host`
+   * only: if the connection was given another address or deleted meanwhile,
+   * the attempt ends instead.
    */
-  | { type: 'prompt-host-key'; fingerprint: string; known: string | null }
+  | { type: 'prompt-host-key'; host: string; fingerprint: string; known: string | null }
   | { type: 'prompt-confirm'; step: StepId; command: ParsedCommand; comments: string[] }
   /**
    * The running command asked for a password; `command` is the password line
@@ -62,6 +64,12 @@ export type ServerMessage =
    * appears).
    */
   | { type: 'prompt-unresolved'; step: StepId; index: number | null; expecting: PromptKind; waitedMs: number }
+  /**
+   * A decision the server asked for no longer applies: what it was about
+   * changed (the password prompt went away, the prompt returned). An answer
+   * to `step` is rejected from now on.
+   */
+  | { type: 'decision-withdrawn'; step: StepId; reason: string }
   | { type: 'command-complete'; index: number; outcome: CommandOutcome }
   | { type: 'session-complete' }
   | { type: 'error'; message: string }

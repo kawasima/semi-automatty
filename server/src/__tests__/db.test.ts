@@ -167,11 +167,20 @@ describe('db - connections', () => {
 
   it('keeps the trusted host key only while host and port stay the same', () => {
     const created = createConnection(ssh());
-    setHostKey(created.id, 'SHA256:abc');
+    setHostKey(created, 'SHA256:abc');
     expect(updateConnection(created.id, ssh({ name: 'renamed' }))!.hostKey).toBe('SHA256:abc');
     expect(updateConnection(created.id, ssh({ port: 2222 }))!.hostKey).toBeUndefined();
-    setHostKey(created.id, 'SHA256:abc');
+    setHostKey(created, 'SHA256:abc');
     expect(updateConnection(created.id, ssh({ port: 2222, host: 'other.example' }))!.hostKey).toBeUndefined();
+  });
+
+  it('trusts a host key only for the address it was seen at', () => {
+    const created = createConnection(ssh());
+    expect(setHostKey({ ...created, port: created.port + 1 }, 'SHA256:abc')).toBe(false);
+    expect(getConnection(created.id)!.hostKey).toBeUndefined();
+    expect(setHostKey(created, 'SHA256:abc')).toBe(true);
+    deleteConnection(created.id);
+    expect(setHostKey(created, 'SHA256:abc')).toBe(false);
   });
 
   it('returns undefined when updating non-existent connection', () => {

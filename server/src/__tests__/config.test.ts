@@ -19,14 +19,18 @@ describe('loadConfig', () => {
       SEMI_AUTOMATTY_DATA_DIR: '/tmp/sa-data',
       SEMI_AUTOMATTY_CLIENT_DIST: '/tmp/sa-client',
       PORT: '0',
-      HOST: '0.0.0.0',
+      HOST: '::1',
     });
     expect(config).toEqual({
-      host: '0.0.0.0',
+      host: '::1',
       port: 0,
       dataDir: '/tmp/sa-data',
       clientDistDir: '/tmp/sa-client',
     });
+  });
+
+  it.each(['0.0.0.0', '192.168.1.10', '::', 'example.com', ''])('refuses HOST=%j: there is no user authentication', (host) => {
+    expect(() => loadConfig({ HOST: host })).toThrow(/Invalid HOST.*no user authentication/);
   });
 
   it.each(['abc', '3000abc', '3e3', '-1', '65536', '', ' 3000'])('rejects PORT=%j', (port) => {

@@ -20,8 +20,8 @@ export interface AppHarness {
 export async function startApp(options: { promptTimeoutMs?: number } = {}): Promise<AppHarness> {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-it-'));
   initDB(dataDir);
-  const server = http.createServer(createApp({ clientDistDir: dataDir, host: '127.0.0.1' }));
-  setupWebSocket(server, { host: '127.0.0.1', ...options });
+  const server = http.createServer(createApp({ clientDistDir: dataDir }));
+  setupWebSocket(server, options);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as { port: number };
   return {

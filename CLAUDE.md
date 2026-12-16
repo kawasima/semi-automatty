@@ -44,7 +44,7 @@ Tests never use `data/`: unit/integration tests and E2E use temporary data direc
 - UI is built with `document.createElement` + `textContent` (XSS prevention)
 - DB access must always use prepared statements
 - Input from outside the process (request origin, REST bodies, WebSocket messages) is parsed in `server/src/input.ts` before use; handlers get typed values or an `InvalidInput`
-- Server binds to `127.0.0.1` by default (security)
+- The server has no user authentication, so it listens on loopback only: `loadConfig` refuses any other `HOST`
 
 ## Key Files
 
@@ -86,7 +86,9 @@ empty lines (ignored)
 - Answers (confirm, skip, password, resolve) carry the step they answer; the server rejects any other. Keystrokes are ignored while a typed command awaits approval
 - Each command is typed on a cleared line (Ctrl+E, Ctrl+U: emacs-style line editing or a canonical-mode tty; vi mode is not supported). A command ends at the shell prompt; its exit status is not observed, so nothing claims success
 - `*****` is input to the command above it: the run asks for it when that command shows a password prompt, then keeps watching the same command. A skipped password sends nothing and does not advance
-- A decision takes answers only after it has been shown for 400 ms (client), so a double click or quick second press cannot answer the next one
+- A decision is about what was observed when it was asked, and is withdrawn (`decision-withdrawn`) when the output shows that changed: a password request ends when the command prints anything else, and the password is sent only if the prompt is still the last output
+- A host key is trusted for the host and port it was seen at; if the connection was edited or deleted meanwhile, nothing is stored and the attempt ends
+- A decision takes answers only after it has been shown for 400 ms (client). This lowers the chance that a double click or quick second press answers the next one; it does not prove the operator read it
 - `server/src/index.ts` imports nothing that loads a native module; it runs the runtime check, then imports `serve.ts`
 - The page's CSP is `default-src 'self'` (plus Wasm and camera); E2E runs every page with other origins blocked and fails on any other CSP violation
 - MediaPipe Tasks posts usage metrics to Google unless the CSP blocks it

@@ -23,6 +23,13 @@ import { Logger } from './logger.js';
 // nothing; the command still waits for input and the run keeps watching it.
 // A command that is skipped takes its password lines with it.
 //
+// A decision is about what was observed when it was asked. When the shell's
+// output shows that this is no longer so (the password prompt was replaced
+// by other output, or the prompt the operator was asked about returned), the
+// decision is withdrawn: the client is told, and an answer to it is rejected.
+// A password is sent only while the password prompt is still the last thing
+// the command printed.
+//
 // The end of a command is observed, never assumed. When neither prompt
 // appears within the timeout, the run does not send anything (it would go to
 // whatever is reading input now); it asks the operator.
@@ -137,6 +144,12 @@ export class CommandOrchestrator {
   confirmPassword(step: StepId, password: string): void {
     const s = this.state;
     if (s.kind !== 'awaiting-password' || s.step !== step) return this.rejectStep(step);
+    // Checked again at the moment of sending: output may have arrived since.
+    if (!this.detector.atPrompt('password-prompt')) {
+      this.reject(`Did not send the password for step ${step}: the command is no longer asking for it`);
+      this.expirePassword(s);
+      return;
+    }
     this.shell.write(`${password}\n`);
     this.statuses[s.index] = 'completed';
     this.logger.log('command', `Sent the password (line ${this.commands[s.index].lineNumber})`);
@@ -213,8 +226,13 @@ export class CommandOrchestrator {
 
   private onOutputQuiet(): void {
     const s = this.state;
+    if (s.kind === 'awaiting-password') {
+      if (!this.detector.atPrompt('password-prompt')) this.expirePassword(s);
+      return;
+    }
     if (s.kind === 'awaiting-prompt' || (s.kind === 'unresolved' && s.index === null)) {
       if (!this.detector.atPrompt('shell-prompt')) return;
+      this.withdraw('the shell prompt appeared');
       this.logger.log('info', 'Shell prompt detected, starting commands');
       this.advance();
       return;
@@ -223,9 +241,35 @@ export class CommandOrchestrator {
     const index = s.index!;
     const input = this.nextInput(index);
     if (input !== undefined && this.detector.atPrompt('password-prompt')) {
+      this.withdraw('the command asked for a password');
       this.askPassword(index, input);
     } else if (this.detector.atPrompt('shell-prompt')) {
+      this.withdraw('the shell prompt returned');
       this.complete(index, { result: 'completed', basis: 'shell-prompt' });
+    }
+  }
+
+  /**
+   * The command printed something after asking for the password (it gave up,
+   * failed, or ended): the request is withdrawn and the password line stays
+   * unanswered, to be asked again if the command asks again. The output is
+   * kept: it is what the command is judged by next.
+   */
+  private expirePassword(s: Extract<RunState, { kind: 'awaiting-password' }>): void {
+    this.withdraw('the command is no longer asking for the password');
+    this.statuses[s.index] = 'pending';
+    this.logger.log('warn', `The password prompt is gone (line ${this.commands[s.index].lineNumber}); nothing was sent`);
+    this.statuses[s.command] = 'executing';
+    this.state = { kind: 'executing', index: s.command, timer: this.promptTimer(s.command) };
+    this.broadcastState();
+    this.onOutputQuiet();
+  }
+
+  /** Tells the client that the decision it was asked for no longer applies. */
+  private withdraw(reason: string): void {
+    const s = this.state;
+    if (s.kind === 'awaiting-password' || s.kind === 'unresolved') {
+      this.sendControl({ type: 'decision-withdrawn', step: s.step, reason });
     }
   }
 

@@ -136,3 +136,19 @@ test('a second click right after Skip does not skip the next command', async ({ 
   await expect(commandItem(page, 'echo b')).toHaveClass(/status-confirming/);
   await expect(commandItem(page, 'echo a')).toHaveClass(/status-skipped/);
 });
+
+test('a password request the command stopped making closes, and the password is not sent', async ({ page, request }) => {
+  const connection = await createLocalConnection(request);
+  const list = await createList(request, ["printf 'Password: '; sleep 1; echo; echo gave-up", '*****', 'echo next'].join('\n'));
+  await runList(page, list, connection);
+
+  await awaitingApproval(page, "$ printf 'Password: '; sleep 1; echo; echo gave-up");
+  await page.click('#btn-confirm');
+  await expect(page.locator('#password-field')).toBeVisible();
+  await page.fill('#password-field', 'hunter2');
+  await expect(logList(page)).toContainText('Decision withdrawn: the command is no longer asking for the password');
+  await expect(page.locator('#password-field')).toBeHidden();
+  await expect(page.locator('#password-field')).toHaveValue('');
+  await awaitingApproval(page, '$ echo next');
+  await expect(commandItem(page, '*****').locator('.cmd-outcome')).toHaveText('not sent');
+});

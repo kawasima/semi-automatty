@@ -49,7 +49,7 @@ const ROWS = 24;
 /** Control messages and keystrokes are small; a paste is the largest. */
 const MAX_MESSAGE_BYTES = 64 * 1024;
 
-export function setupWebSocket(httpServer: Server, options: { host: string; promptTimeoutMs?: number }): void {
+export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: number } = {}): void {
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
 
   httpServer.on('upgrade', (req: IncomingMessage, socket, head) => {
@@ -58,7 +58,7 @@ export function setupWebSocket(httpServer: Server, options: { host: string; prom
       return;
     }
     // A page from another site must not drive a shell (see isOwnOrigin).
-    if (!isOwnOrigin(req, options.host)) {
+    if (!isOwnOrigin(req)) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       return;
     }
@@ -106,6 +106,8 @@ export function setupWebSocket(httpServer: Server, options: { host: string; prom
     });
     let detector: PromptDetector | null = null;
     let shell: ShellProvider | null = null;
+    /** Why the attempt was refused, when the reason is ours and not the SSH library's. */
+    let refused: string | null = null;
 
     try {
       const saved = msg.connection === 'local' ? null : getConnection(msg.connection);
@@ -149,14 +151,18 @@ export function setupWebSocket(httpServer: Server, options: { host: string; prom
             attempt.hostKey = {
               fingerprint,
               trust: () => {
-                setHostKey(saved.id, fingerprint);
-                logger.log('info', `Trusted host key ${fingerprint}`);
+                if (!setHostKey(saved, fingerprint)) {
+                  refused = `${saved.host}:${saved.port} is no longer this connection's address (edited or deleted while the host key awaited a decision); connect again`;
+                  resolve(false);
+                  return;
+                }
+                logger.log('info', `Trusted host key ${fingerprint} for ${saved.host}:${saved.port}`);
                 resolve(true);
               },
             };
             cancel.signal.addEventListener('abort', () => resolve(false), { once: true });
             logger.log('warn', known ? `Host key changed: was ${known}, now ${fingerprint}` : `Unknown host key ${fingerprint}`);
-            send(owner, { type: 'prompt-host-key', fingerprint, known });
+            send(owner, { type: 'prompt-host-key', host: `${saved.host}:${saved.port}`, fingerprint, known });
           });
         };
         const password = saved.authMethod === 'password' ? msg.secret : undefined;
@@ -180,7 +186,7 @@ export function setupWebSocket(httpServer: Server, options: { host: string; prom
     } catch (err) {
       shell?.disconnect();
       detector?.dispose();
-      const message = (err as Error).message || String(err);
+      const message = refused ?? ((err as Error).message || String(err));
       if (slot === attempt) {
         slot = { kind: 'none' };
         console.error('[session] Connection failed:', message);

@@ -7,6 +7,7 @@ import http from 'http';
 import type { ConnectionInput } from '../../../shared/types.js';
 import { startApp, SessionClient, saveConnection, type AppHarness } from './support/app-harness.js';
 import { startTestSshServer, type TestSshServer } from './support/test-ssh-server.js';
+import { deleteConnection, getConnection, setHostKey, updateConnection } from '../db.js';
 
 // End-to-end session flow over the real WebSocket protocol, against a real
 // PTY (local shell) and a real SSH server. These exercise the native and
@@ -184,6 +185,26 @@ describe('local shell session', () => {
     expect((await client.next('prompt-confirm')).command.content).toBe('echo next');
   });
 
+  it('withdraws a password request the command stopped making, and sends nothing to the shell', async () => {
+    await openSession(local());
+    // Asks, gives up after a second without reading, and ends.
+    client.start(["printf 'Password: '; sleep 1; echo; echo gave-up", '*****', 'echo next'].join('\n'));
+    client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
+    const prompt = await client.next('prompt-password');
+    expect((await client.next('decision-withdrawn')).step).toBe(prompt.step);
+    expect((await client.next('command-complete')).index).toBe(0);
+    const next = await client.next('prompt-confirm');
+    expect(next.command.content).toBe('echo next');
+
+    client.send({ type: 'confirm-with-password', step: prompt.step, password: 'hunter2' });
+    await client.next('error');
+    client.send({ type: 'confirm', step: next.step });
+    await client.next('session-complete');
+    expect(client.output).not.toContain('hunter2');
+    const state = client.messages.filter((m) => m.type === 'state-update').at(-1);
+    expect(state?.type === 'state-update' && state.state.commands.map((c) => c.status)).toEqual(['completed', 'skipped', 'completed']);
+  });
+
   it('reports why the session ended when the shell exits', async () => {
     await openSession(local());
     client.type('exit 3\r');
@@ -314,7 +335,7 @@ describe('SSH session', () => {
     const connection = saved();
     await openSession(connection, sshd.password);
     const asked = client.messages.filter((m) => m.type === 'prompt-host-key');
-    expect(asked).toEqual([{ type: 'prompt-host-key', fingerprint: expect.stringMatching(/^SHA256:/), known: null }]);
+    expect(asked).toEqual([{ type: 'prompt-host-key', host: `127.0.0.1:${sshd.port}`, fingerprint: expect.stringMatching(/^SHA256:/), known: null }]);
     client.send({ type: 'disconnect' });
     await client.next('disconnected');
 
@@ -334,8 +355,7 @@ describe('SSH session', () => {
     try {
       const moved = saved({}, impostor);
       // Same host and port as the trusted entry, as an attacker would see it.
-      const { setHostKey } = await import('../db.js');
-      setHostKey(moved, (trusted as { fingerprint: string }).fingerprint);
+      setHostKey({ id: moved, host: '127.0.0.1', port: impostor.port }, (trusted as { fingerprint: string }).fingerprint);
       client.trustHostKeys = false;
       const from = client.messages.length;
       client.send({ type: 'connect', connection: moved, secret: impostor.password });
@@ -353,6 +373,23 @@ describe('SSH session', () => {
     } finally {
       await impostor.close();
     }
+  });
+
+  it.each([
+    ['given another address', (id: number) => updateConnection(id, {
+      name: 'moved', connectionType: 'ssh', host: '127.0.0.1', port: sshd.port + 1, username: sshd.username, authMethod: 'password',
+    })],
+    ['deleted', (id: number) => deleteConnection(id)],
+  ])('does not trust a host key for a connection %s while the key awaited a decision', async (_, change) => {
+    const connection = saved();
+    client.trustHostKeys = false;
+    client.send({ type: 'connect', connection, secret: sshd.password });
+    const asked = await client.next('prompt-host-key');
+    change(connection);
+    client.send({ type: 'trust-host-key', fingerprint: asked.fingerprint });
+    expect((await client.next('disconnected')).reason).toMatch(/no longer this connection's address/);
+    expect(sshd.events.filter((e) => e.startsWith('auth:'))).toEqual([]);
+    expect(getConnection(connection)?.hostKey).toBeUndefined();
   });
 
   it('reports why the session ended when the remote shell exits', async () => {

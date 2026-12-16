@@ -400,8 +400,8 @@ class RunSession {
 
       case 'prompt-host-key': {
         const question = msg.known
-          ? `WARNING: the host key has changed.\n\nTrusted: ${msg.known}\nNow:     ${msg.fingerprint}\n\nThis can mean someone is intercepting the connection. Connect anyway and trust the new key?`
-          : `First connection to this host.\n\nHost key: ${msg.fingerprint}\n\nTrust this key and connect?`;
+          ? `WARNING: the host key of ${msg.host} has changed.\n\nTrusted: ${msg.known}\nNow:     ${msg.fingerprint}\n\nThis can mean someone is intercepting the connection. Connect anyway and trust the new key?`
+          : `First connection to ${msg.host}.\n\nHost key: ${msg.fingerprint}\n\nTrust this key and connect?`;
         if (confirm(question)) this.send({ type: 'trust-host-key', fingerprint: msg.fingerprint });
         else this.abort();
         break;
@@ -438,11 +438,11 @@ class RunSession {
         showUnresolvedBar(msg);
         break;
 
-      case 'command-complete':
-        // A prompt that returned late settles an unresolved step by itself.
-        if (this.pending?.kind === 'unresolved') {
+      case 'decision-withdrawn':
+        if (this.pending?.step === msg.step) {
           this.pending = null;
           hideDecisionBars();
+          addLogEntry({ timestamp: new Date().toISOString(), level: 'warn', message: `Decision withdrawn: ${msg.reason}` });
         }
         break;
 
