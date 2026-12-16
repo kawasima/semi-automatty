@@ -23,7 +23,7 @@ export class HandGestureDetector {
   private video: HTMLVideoElement | null = null;
   private stream: MediaStream | null = null;
   private running = false;
-  private rafId = 0;
+  private cancelNextFrame: (() => void) | null = null;
   private lastVideoTime = -1;
   private readonly gate = new ApprovalGate();
 
@@ -54,19 +54,18 @@ export class HandGestureDetector {
     await this.video.play();
   }
 
-  private async createRecognizer(vision: WasmFileset): Promise<GestureRecognizer> {
-    const create = (delegate: 'GPU' | 'CPU') =>
-      GestureRecognizer.createFromOptions(vision, {
-        baseOptions: { modelAssetPath, delegate },
-        runningMode: 'VIDEO',
-        numHands: 1,
-      });
-    try {
-      return await create('GPU');
-    } catch (err) {
-      console.warn('Gesture recognizer: GPU delegate unavailable, falling back to CPU', err);
-      return create('CPU');
-    }
+  private createRecognizer(vision: WasmFileset): Promise<GestureRecognizer> {
+    // The CPU delegate (XNNPACK) is used on purpose. Measured in Chromium:
+    // with a hardware GPU (Apple M3 Max) both delegates take ~18 ms a frame,
+    // but the GPU delegate needs ~5 s to start (shader compilation) against
+    // ~0.5 s. Where WebGL is software-rendered (no GPU, VMs, remote desktop,
+    // blocklisted drivers) the GPU delegate does not fail: it runs on
+    // SwiftShader at 50-130 ms a frame, against ~18 ms on the CPU.
+    return GestureRecognizer.createFromOptions(vision, {
+      baseOptions: { modelAssetPath, delegate: 'CPU' },
+      runningMode: 'VIDEO',
+      numHands: 1,
+    });
   }
 
   /**
@@ -79,15 +78,13 @@ export class HandGestureDetector {
     this.gate.reset();
     if (this.running || !this.recognizer || !this.video) return;
     this.running = true;
-    this.detectLoop();
+    this.scheduleNextFrame();
   }
 
   stop(): void {
     this.running = false;
-    if (this.rafId) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = 0;
-    }
+    this.cancelNextFrame?.();
+    this.cancelNextFrame = null;
   }
 
   dispose(): void {
@@ -107,7 +104,24 @@ export class HandGestureDetector {
     this.lastVideoTime = -1;
   }
 
-  private detectLoop(): void {
+  /**
+   * Recognizes each new camera frame once. requestVideoFrameCallback fires
+   * per decoded frame; requestAnimationFrame fires per display refresh
+   * (60-120 Hz), and for a camera stream video.currentTime advances on every
+   * refresh, so it cannot tell a new frame from a repeated one.
+   */
+  private scheduleNextFrame(): void {
+    const video = this.video!;
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      const id = video.requestVideoFrameCallback(() => this.detectFrame());
+      this.cancelNextFrame = () => video.cancelVideoFrameCallback(id);
+    } else {
+      const id = requestAnimationFrame(() => this.detectFrame());
+      this.cancelNextFrame = () => cancelAnimationFrame(id);
+    }
+  }
+
+  private detectFrame(): void {
     if (!this.running) return;
 
     const video = this.video!;
@@ -125,6 +139,6 @@ export class HandGestureDetector {
       }
     }
 
-    this.rafId = requestAnimationFrame(() => this.detectLoop());
+    this.scheduleNextFrame();
   }
 }

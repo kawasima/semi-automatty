@@ -74,7 +74,7 @@ test.describe('a thumbs-up kept raised', () => {
     await expect(confirmCommand(page)).toHaveText('$ echo first-$((1+1))');
 
     // If the hand is enabled while the thumb is up, the first approval waits
-    // for the video to lower it, up to about 22 s.
+    // for the video to lower it, up to one loop (9.5 s).
     await enableHand(page);
     await expect(commandItem(page, 'echo first-')).toHaveClass(/status-completed/, { timeout: 30_000 });
     await expect(confirmCommand(page)).toHaveText('$ echo second-$((2+2))');

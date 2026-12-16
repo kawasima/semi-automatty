@@ -31,8 +31,10 @@ export const GESTURE_VIDEOS = {
   /**
    * One approval, then the thumb stays up. The thumb segment is long enough
    * that, after the approval, many frames are recognized before the loop.
+   * The video is already playing when the hand is enabled, so the first
+   * approval may wait for most of one loop: keep the loop short.
    */
-  thumbLong: [['none', 1.5], ['thumb_up', 20]],
+  thumbLong: [['none', 1.5], ['thumb_up', 8]],
 } satisfies Record<string, Segment[]>;
 
 export type GestureVideo = keyof typeof GESTURE_VIDEOS;
