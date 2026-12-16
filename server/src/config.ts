@@ -39,8 +39,10 @@ export interface ServerConfig {
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const repoRoot = path.dirname(findServerPackageRoot());
-  const port = Number.parseInt(env.PORT ?? '3000', 10);
-  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+  // Digits only: parseInt would accept "3000abc" or "3e3".
+  const rawPort = env.PORT ?? '3000';
+  const port = /^\d{1,5}$/.test(rawPort) ? Number(rawPort) : NaN;
+  if (!(port >= 0 && port <= 65535)) {
     throw new Error(`Invalid PORT: ${env.PORT}`);
   }
   return {

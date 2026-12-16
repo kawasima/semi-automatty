@@ -29,7 +29,7 @@ describe('loadConfig', () => {
     });
   });
 
-  it('rejects an invalid port', () => {
-    expect(() => loadConfig({ PORT: 'abc' })).toThrow(/Invalid PORT/);
+  it.each(['abc', '3000abc', '3e3', '-1', '65536', '', ' 3000'])('rejects PORT=%j', (port) => {
+    expect(() => loadConfig({ PORT: port })).toThrow(/Invalid PORT/);
   });
 });

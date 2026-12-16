@@ -11,15 +11,17 @@
 // This file is executed directly by Node's type stripping in postinstall, so
 // it must use erasable TypeScript syntax only and must not import local files.
 
-import Database from 'better-sqlite3';
-import pty from 'node-pty';
+// The native modules are imported inside the checks: a binary that fails to
+// load throws at import time, and a top-level import would bypass the
+// diagnostics below.
 
 export interface RuntimeCheckFailure {
   module: string;
   error: string;
 }
 
-function checkSqlite(): void {
+async function checkSqlite(): Promise<void> {
+  const { default: Database } = await import('better-sqlite3');
   const db = new Database(':memory:');
   try {
     const row = db.prepare('SELECT 1 AS ok').get() as { ok: number };
@@ -29,7 +31,8 @@ function checkSqlite(): void {
   }
 }
 
-function checkPty(timeoutMs: number): Promise<void> {
+async function checkPty(timeoutMs: number): Promise<void> {
+  const { default: pty } = await import('node-pty');
   return new Promise((resolve, reject) => {
     // Spawning the current Node binary avoids depending on any shell.
     const term = pty.spawn(process.execPath, ['-e', 'process.stdout.write("pty-ok")'], {
@@ -58,7 +61,7 @@ function checkPty(timeoutMs: number): Promise<void> {
 export async function runRuntimeCheck(): Promise<RuntimeCheckFailure[]> {
   const failures: RuntimeCheckFailure[] = [];
   try {
-    checkSqlite();
+    await checkSqlite();
   } catch (err) {
     failures.push({ module: 'better-sqlite3', error: String(err) });
   }
