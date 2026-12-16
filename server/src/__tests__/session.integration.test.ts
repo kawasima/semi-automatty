@@ -156,7 +156,9 @@ describe('SSH session', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-key-'));
     try {
       const keyPath = path.join(dir, 'id_ed25519');
-      execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', 'key-passphrase', '-C', 'test', '-f', keyPath]);
+      // One KDF round instead of 16: decryption takes the same path, and ssh2
+      // runs bcrypt-pbkdf in JavaScript (twice here, with the wrong passphrase).
+      execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-a', '1', '-N', 'key-passphrase', '-C', 'test', '-f', keyPath]);
       const keyed = await startTestSshServer({ authorizedKey: fs.readFileSync(`${keyPath}.pub`, 'utf-8') });
       try {
         const config: ConnectionConfig = {
