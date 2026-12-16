@@ -6,7 +6,8 @@ import { WebSocket } from 'ws';
 import type { ClientMessage, ServerMessage } from '../../../../shared/protocol.js';
 import { createApp } from '../../server.js';
 import { setupWebSocket } from '../../ws-handler.js';
-import { initDB, closeDB } from '../../db.js';
+import { initDB, closeDB, createConnection, createList } from '../../db.js';
+import type { ConnectionInput } from '../../../../shared/types.js';
 
 /** The application server on an ephemeral port with a throwaway data dir. */
 export interface AppHarness {
@@ -15,11 +16,12 @@ export interface AppHarness {
   close(): Promise<void>;
 }
 
-export async function startApp(): Promise<AppHarness> {
+/** `promptTimeoutMs` shortens the wait before the operator is asked (default 30 s). */
+export async function startApp(options: { promptTimeoutMs?: number } = {}): Promise<AppHarness> {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-it-'));
   initDB(dataDir);
-  const server = http.createServer(createApp({ clientDistDir: dataDir }));
-  setupWebSocket(server);
+  const server = http.createServer(createApp({ clientDistDir: dataDir, host: '127.0.0.1' }));
+  setupWebSocket(server, { host: '127.0.0.1', ...options });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as { port: number };
   return {
@@ -32,6 +34,18 @@ export async function startApp(): Promise<AppHarness> {
       fs.rmSync(dataDir, { recursive: true, force: true });
     },
   };
+}
+
+/** Saves a connection, as the connection dialog does; returns its id. */
+export function saveConnection(input: Partial<ConnectionInput> & Pick<ConnectionInput, 'connectionType'>): number {
+  return createConnection({
+    name: 'test', host: '', port: 0, username: '', authMethod: 'password', ...input,
+  }).id;
+}
+
+/** Saves a command list; returns its id. */
+export function saveList(content: string): number {
+  return createList('test', content).id;
 }
 
 function opened(ws: WebSocket): Promise<void> {
@@ -49,6 +63,8 @@ function opened(ws: WebSocket): Promise<void> {
 export class SessionClient {
   readonly messages: ServerMessage[] = [];
   output = '';
+  /** Answers every host key question with "trust", like an operator who checked it. */
+  trustHostKeys = true;
   private cursor = 0;
   private waiters: Array<() => void> = [];
 
@@ -58,21 +74,35 @@ export class SessionClient {
         this.output += raw.toString('utf-8');
         return;
       }
-      this.messages.push(JSON.parse(raw.toString()) as ServerMessage);
+      const msg = JSON.parse(raw.toString()) as ServerMessage;
+      this.messages.push(msg);
+      if (msg.type === 'prompt-host-key' && this.trustHostKeys) {
+        this.send({ type: 'trust-host-key', fingerprint: msg.fingerprint });
+      }
       for (const w of this.waiters.splice(0)) w();
     });
   }
 
-  static async connect(wsUrl: string): Promise<SessionClient> {
+  static async connect(wsUrl: string, headers: Record<string, string> = {}): Promise<SessionClient> {
     // Listen before the socket opens: a frame can arrive in the same chunk
     // as the handshake response and would be lost otherwise.
-    const client = new SessionClient(new WebSocket(`${wsUrl}/ws/session`));
+    const client = new SessionClient(new WebSocket(`${wsUrl}/ws/session`, { headers }));
     await opened(client.ws);
     return client;
   }
 
   send(msg: ClientMessage): void {
     this.ws.send(JSON.stringify(msg));
+  }
+
+  /** Sends a text frame as is, for messages the protocol does not allow. */
+  sendRaw(text: string): void {
+    this.ws.send(text);
+  }
+
+  /** Saves `commands` as a list and starts the run with it. */
+  start(commands: string): void {
+    this.send({ type: 'start', listId: saveList(commands) });
   }
 
   /** Keystrokes, as the browser's terminal sends them. */

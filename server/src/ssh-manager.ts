@@ -1,6 +1,23 @@
-import { Client as SSHClient, type ClientChannel } from 'ssh2';
-import type { ConnectionConfig } from '../../shared/types.js';
+import { createHash } from 'crypto';
+import { Client as SSHClient, type ClientChannel, type ConnectConfig } from 'ssh2';
 import type { ShellProvider } from './shell-provider.js';
+
+export interface SshTarget {
+  host: string;
+  port: number;
+  username: string;
+  authMethod: 'password' | 'privateKey';
+  password?: string;
+  privateKey?: string;
+  passphrase?: string;
+}
+
+/**
+ * Decides whether to trust the host key with this fingerprint. ssh2 accepts
+ * any host key unless told otherwise, which hands the password to whoever
+ * answers on the address.
+ */
+export type HostKeyVerifier = (fingerprint: string) => Promise<boolean>;
 
 /**
  * Keepalive for sessions that sit idle while the operator reads a command:
@@ -9,6 +26,18 @@ import type { ShellProvider } from './shell-provider.js';
  */
 const KEEPALIVE_INTERVAL_MS = 15_000;
 const KEEPALIVE_COUNT_MAX = 4;
+
+/**
+ * ssh2's handshake timeout runs until authentication succeeds, which includes
+ * the time the operator takes to decide about an unknown host key. Its
+ * default (20 s) is too short for reading a fingerprint.
+ */
+const READY_TIMEOUT_MS = 120_000;
+
+/** The host key's fingerprint in OpenSSH's format (`ssh-keygen -lf`). */
+export function fingerprint(key: Buffer): string {
+  return `SHA256:${createHash('sha256').update(key).digest('base64').replace(/=+$/, '')}`;
+}
 
 export class SSHManager implements ShellProvider {
   private client: SSHClient;
@@ -27,7 +56,7 @@ export class SSHManager implements ShellProvider {
    * the connection fails, if the connection closes first, or when `signal`
    * aborts; in every rejected case the connection is closed.
    */
-  async connect(config: ConnectionConfig, cols = 80, rows = 24, signal?: AbortSignal): Promise<void> {
+  async connect(config: SshTarget, verifyHostKey: HostKeyVerifier, cols = 80, rows = 24, signal?: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
       let settled = false;
       let exitReason = 'SSH channel closed';
@@ -86,22 +115,20 @@ export class SSHManager implements ShellProvider {
       // too many authentication attempts.
       this.client.on('close', () => fail(new Error('SSH: connection closed before a shell was opened')));
 
-      const connectConfig: Record<string, unknown> = {
+      const connectConfig: ConnectConfig = {
         host: config.host,
         port: config.port,
         username: config.username,
         keepaliveInterval: KEEPALIVE_INTERVAL_MS,
         keepaliveCountMax: KEEPALIVE_COUNT_MAX,
+        readyTimeout: READY_TIMEOUT_MS,
+        hostVerifier: (key: Buffer, verify: (valid: boolean) => void) => {
+          verifyHostKey(fingerprint(key)).then(verify, () => verify(false));
+        },
+        ...(config.authMethod === 'password'
+          ? { password: config.password }
+          : { privateKey: config.privateKey, passphrase: config.passphrase }),
       };
-
-      if (config.authMethod === 'password') {
-        connectConfig.password = config.password;
-      } else if (config.authMethod === 'privateKey') {
-        connectConfig.privateKey = config.privateKey;
-        if (config.passphrase) {
-          connectConfig.passphrase = config.passphrase;
-        }
-      }
 
       console.log(`[ssh] Connecting to ${config.host}:${config.port} as ${config.username} (auth: ${config.authMethod})`);
       try {
@@ -117,14 +144,6 @@ export class SSHManager implements ShellProvider {
     this.shell?.write(data);
   }
 
-  sendCommand(command: string): void {
-    this.shell?.write(command + '\n');
-  }
-
-  typeCommand(command: string): void {
-    this.shell?.write(command);
-  }
-
   resize(cols: number, rows: number): void {
     this.shell?.setWindow(rows, cols, 0, 0);
   }
@@ -133,9 +152,5 @@ export class SSHManager implements ShellProvider {
     this.shell?.close();
     this.client.end();
     this.shell = null;
-  }
-
-  get isConnected(): boolean {
-    return this.shell !== null;
   }
 }

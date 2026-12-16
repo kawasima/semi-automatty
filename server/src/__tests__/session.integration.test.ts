@@ -3,8 +3,9 @@ import os from 'os';
 import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
-import type { ConnectionConfig } from '../../../shared/types.js';
-import { startApp, SessionClient, type AppHarness } from './support/app-harness.js';
+import http from 'http';
+import type { ConnectionInput } from '../../../shared/types.js';
+import { startApp, SessionClient, saveConnection, type AppHarness } from './support/app-harness.js';
 import { startTestSshServer, type TestSshServer } from './support/test-ssh-server.js';
 
 // End-to-end session flow over the real WebSocket protocol, against a real
@@ -14,7 +15,8 @@ import { startTestSshServer, type TestSshServer } from './support/test-ssh-serve
 // The output is computed by the shell, so it cannot be confused with the
 // echoed command text.
 const COMMANDS = ['# first step', 'echo out-$((20+22))', '', '# second step', 'echo never-run'].join('\n');
-const LOCAL: ConnectionConfig = { type: 'local', shellPath: '/bin/sh', workingDir: os.tmpdir() };
+/** A saved local connection on /bin/sh, so prompts do not depend on the developer's shell. */
+const local = () => saveConnection({ connectionType: 'local', shellPath: '/bin/sh', workingDir: os.tmpdir() });
 
 let app: AppHarness;
 let client: SessionClient;
@@ -29,8 +31,8 @@ afterEach(async () => {
   await app.close();
 });
 
-async function openSession(config: ConnectionConfig, c: SessionClient = client): Promise<void> {
-  c.send({ type: 'connect', config });
+async function openSession(connection: number | 'local', secret?: string, c: SessionClient = client): Promise<void> {
+  c.send({ type: 'connect', connection, secret });
   await c.next('connected');
 }
 
@@ -42,7 +44,7 @@ const settle = (ms = 300) => new Promise((r) => setTimeout(r, ms));
  * observable effect on the way.
  */
 async function runConfirmThenSkip(): Promise<void> {
-  client.send({ type: 'start', commands: COMMANDS });
+  client.start(COMMANDS);
 
   const first = await client.next('prompt-confirm');
   expect(first.command.content).toBe('echo out-$((20+22))');
@@ -50,7 +52,7 @@ async function runConfirmThenSkip(): Promise<void> {
 
   client.send({ type: 'confirm', step: first.step });
   const done = await client.next('command-complete');
-  expect(done).toMatchObject({ index: 1, outcome: { result: 'completed', basis: 'prompt-returned' } });
+  expect(done).toMatchObject({ index: 1, outcome: { result: 'completed', basis: 'shell-prompt' } });
   expect(client.loggedOutput()).toContain('out-42');
   expect(client.output).toContain('out-42');
 
@@ -68,15 +70,15 @@ async function runConfirmThenSkip(): Promise<void> {
 
 describe('local shell session', () => {
   it('confirms a command and skips one', async () => {
-    await openSession(LOCAL);
+    await openSession(local());
     await runConfirmThenSkip();
     client.send({ type: 'disconnect' });
     await client.next('disconnected');
   });
 
   it('ignores keystrokes while a typed command awaits approval, and passes them while it runs', async () => {
-    await openSession(LOCAL);
-    client.send({ type: 'start', commands: 'read answer; echo got-$answer' });
+    await openSession(local());
+    client.start('read answer; echo got-$answer');
     const prompt = await client.next('prompt-confirm');
 
     // Enter, or an edit of the typed line, must not run or change it.
@@ -93,8 +95,8 @@ describe('local shell session', () => {
   });
 
   it('rejects an answer for a step that is not pending', async () => {
-    await openSession(LOCAL);
-    client.send({ type: 'start', commands: 'echo one-$((0+1))\necho two-$((1+1))' });
+    await openSession(local());
+    client.start('echo one-$((0+1))\necho two-$((1+1))');
     const first = await client.next('prompt-confirm');
     client.send({ type: 'confirm', step: first.step });
     await client.next('prompt-confirm');
@@ -108,8 +110,8 @@ describe('local shell session', () => {
   });
 
   it('aborts and clears the typed command', async () => {
-    await openSession(LOCAL);
-    client.send({ type: 'start', commands: COMMANDS });
+    await openSession(local());
+    client.start(COMMANDS);
     await client.next('prompt-confirm');
     client.send({ type: 'abort' });
     await client.next('state-update', (m) => m.state.phase === 'aborted');
@@ -120,29 +122,64 @@ describe('local shell session', () => {
     ['a missing file', '/nonexistent/shell'],
     ['a directory', os.tmpdir()],
   ])('rejects a shell path that is %s', async (_what, shellPath) => {
-    client.send({ type: 'connect', config: { type: 'local', shellPath } });
+    client.send({ type: 'connect', connection: saveConnection({ connectionType: 'local', shellPath }) });
     const msg = await client.next('error');
     expect(msg.message).toBe(`Connection failed: Shell is not an executable file: ${shellPath}`);
     expect(client.types()).not.toContain('connected');
   });
 
   it('rejects a working directory that does not exist', async () => {
-    client.send({ type: 'connect', config: { ...LOCAL, workingDir: '/nonexistent/dir' } });
+    client.send({ type: 'connect', connection: saveConnection({ connectionType: 'local', shellPath: '/bin/sh', workingDir: '/nonexistent/dir' }) });
     const msg = await client.next('error');
     expect(msg.message).toBe('Connection failed: Working directory does not exist: /nonexistent/dir');
   });
 
+  it('does not let keys typed while a command ran become part of the next command', async () => {
+    // Typeahead shows up after the prompt ("$ rm "), so the prompt may not be
+    // recognized (bash) and the operator settles the command, as in real use.
+    await client.close();
+    await app.close();
+    app = await startApp({ promptTimeoutMs: 600 });
+    client = await SessionClient.connect(app.wsUrl);
+    await openSession(local());
+    client.start('sleep 0.3\necho two-$((1+1))');
+    client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
+    // Typed while `sleep` runs; the shell reads it once sleep returns.
+    client.type('rm ');
+    await expect.poll(() => client.types().filter((t) => t === 'prompt-confirm' || t === 'prompt-unresolved').length, { timeout: 5_000 }).toBe(2);
+    const unresolved = client.messages.find((m) => m.type === 'prompt-unresolved');
+    if (unresolved) client.send({ type: 'resolve', step: unresolved.step, result: 'completed' });
+
+    const second = await client.next('prompt-confirm', (m) => m.command.content.startsWith('echo two'));
+    client.send({ type: 'confirm', step: second.step });
+    await client.next('session-complete');
+    expect(client.loggedOutput()).toContain('two-2');
+    expect(client.loggedOutput()).not.toMatch(/rm: /);
+  });
+
+  it('ends a command at its password prompt and sends the password step to it', async () => {
+    await openSession(local());
+    client.start(["printf 'Password: '; stty -echo; read pw; stty echo; echo; echo len-${#pw}", '*****'].join('\n'));
+    client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
+    expect((await client.next('command-complete')).outcome.basis).toBe('password-prompt');
+    const prompt = await client.next('prompt-password');
+    client.send({ type: 'confirm-with-password', step: prompt.step, password: 'hunter2' });
+    expect((await client.next('command-complete')).outcome.basis).toBe('shell-prompt');
+    expect(client.loggedOutput()).toContain('len-7');
+    expect(client.loggedOutput()).not.toContain('hunter2');
+  });
+
   it('reports why the session ended when the shell exits', async () => {
-    await openSession(LOCAL);
+    await openSession(local());
     client.type('exit 3\r');
     const msg = await client.next('disconnected');
     expect(msg.reason).toBe('Shell exited with code 3');
   });
 
   it('ends the session when the shell dies while a command awaits approval', async () => {
-    await openSession(LOCAL);
+    await openSession(local());
     // The first command kills its own shell shortly after returning.
-    client.send({ type: 'start', commands: '(sleep 0.5; kill -9 $$) &\necho second' });
+    client.start('(sleep 0.5; kill -9 $$) &\necho second');
     const first = await client.next('prompt-confirm');
     client.send({ type: 'confirm', step: first.step });
     const second = await client.next('prompt-confirm');
@@ -164,15 +201,17 @@ describe('SSH session', () => {
     await sshd.close();
   });
 
-  const base = (): ConnectionConfig => ({
-    type: 'ssh',
+  const saved = (overrides: Partial<ConnectionInput> = {}, server: TestSshServer = sshd) => saveConnection({
+    connectionType: 'ssh',
     host: '127.0.0.1',
-    port: sshd.port,
-    username: sshd.username,
+    port: server.port,
+    username: server.username,
+    authMethod: 'password',
+    ...overrides,
   });
 
   it('authenticates with a password, runs commands on a PTY and disconnects', async () => {
-    await openSession({ ...base(), authMethod: 'password', password: sshd.password });
+    await openSession(saved(), sshd.password);
     expect(sshd.events).toContain('auth:password:ok');
     expect(sshd.events).toContain('pty:xterm-256color:80x24');
     expect(sshd.events).toContain('shell');
@@ -185,7 +224,7 @@ describe('SSH session', () => {
   });
 
   it('authenticates with a private key', async () => {
-    await openSession({ ...base(), authMethod: 'privateKey', privateKey: sshd.clientPrivateKey });
+    await openSession(saved({ authMethod: 'privateKey', privateKey: sshd.clientPrivateKey }));
     expect(sshd.events).toContain('auth:publickey:ok');
     await runConfirmThenSkip();
   });
@@ -199,21 +238,13 @@ describe('SSH session', () => {
       execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-a', '1', '-N', 'key-passphrase', '-C', 'test', '-f', keyPath]);
       const keyed = await startTestSshServer({ authorizedKey: fs.readFileSync(`${keyPath}.pub`, 'utf-8') });
       try {
-        const config: ConnectionConfig = {
-          type: 'ssh',
-          host: '127.0.0.1',
-          port: keyed.port,
-          username: keyed.username,
-          authMethod: 'privateKey',
-          privateKey: fs.readFileSync(keyPath, 'utf-8'),
-          passphrase: 'key-passphrase',
-        };
-        await openSession(config);
+        const connection = saved({ authMethod: 'privateKey', privateKey: fs.readFileSync(keyPath, 'utf-8') }, keyed);
+        await openSession(connection, 'key-passphrase');
         expect(keyed.events).toContain('auth:publickey:ok');
         client.send({ type: 'disconnect' });
         await client.next('disconnected');
 
-        client.send({ type: 'connect', config: { ...config, passphrase: 'wrong' } });
+        client.send({ type: 'connect', connection, secret: 'wrong' });
         const err = await client.next('error');
         expect(err.message).toMatch(/Connection failed/);
       } finally {
@@ -227,9 +258,9 @@ describe('SSH session', () => {
   it('uses output sent before the session is established', async () => {
     const early = await startTestSshServer({ greeting: 'Welcome to the test host\r\n$ ' });
     try {
-      await openSession({ type: 'ssh', host: '127.0.0.1', port: early.port, username: early.username, authMethod: 'password', password: early.password });
+      await openSession(saved({}, early), early.password);
       await expect.poll(() => client.output).toContain('Welcome to the test host');
-      client.send({ type: 'start', commands: 'echo hi' });
+      client.start('echo hi');
       // The only prompt was in the early output.
       await client.next('prompt-confirm', () => true, 3_000);
     } finally {
@@ -239,7 +270,7 @@ describe('SSH session', () => {
   });
 
   it('rejects a wrong password without opening a shell', async () => {
-    client.send({ type: 'connect', config: { ...base(), authMethod: 'password', password: 'wrong' } });
+    client.send({ type: 'connect', connection: saved(), secret: 'wrong' });
     const msg = await client.next('error');
     expect(msg.message).toMatch(/Connection failed: SSH: /);
     expect(sshd.events).toContain('auth:password:rejected');
@@ -249,7 +280,7 @@ describe('SSH session', () => {
   it('rejects an unknown private key', async () => {
     const other = await startTestSshServer();
     try {
-      client.send({ type: 'connect', config: { ...base(), authMethod: 'privateKey', privateKey: other.clientPrivateKey } });
+      client.send({ type: 'connect', connection: saved({ authMethod: 'privateKey', privateKey: other.clientPrivateKey }) });
       await client.next('error');
       expect(sshd.events).toContain('auth:publickey:rejected');
       expect(sshd.events).not.toContain('shell');
@@ -259,15 +290,60 @@ describe('SSH session', () => {
   });
 
   it('rejects an invalid prompt pattern before connecting', async () => {
-    client.send({ type: 'connect', config: { ...base(), authMethod: 'password', password: sshd.password, promptPattern: '(' } });
+    client.send({ type: 'connect', connection: saved({ promptPattern: '(' }), secret: sshd.password });
     const err = await client.next('error');
     expect(err.message).toMatch(/^Connection failed: Invalid prompt pattern/);
     await settle();
     expect(sshd.events).toEqual([]);
   });
 
+  it('asks about an unknown host key once, and remembers the one trusted', async () => {
+    const connection = saved();
+    await openSession(connection, sshd.password);
+    const asked = client.messages.filter((m) => m.type === 'prompt-host-key');
+    expect(asked).toEqual([{ type: 'prompt-host-key', fingerprint: expect.stringMatching(/^SHA256:/), known: null }]);
+    client.send({ type: 'disconnect' });
+    await client.next('disconnected');
+
+    await openSession(connection, sshd.password);
+    expect(client.messages.filter((m) => m.type === 'prompt-host-key')).toHaveLength(1);
+  });
+
+  it('does not authenticate to a host whose key changed until the operator trusts it', async () => {
+    const connection = saved();
+    await openSession(connection, sshd.password);
+    const trusted = client.messages.find((m) => m.type === 'prompt-host-key')!;
+    client.send({ type: 'disconnect' });
+    await client.next('disconnected');
+
+    // Another server (another host key) answers on the saved address.
+    const impostor = await startTestSshServer({ username: sshd.username, password: sshd.password });
+    try {
+      const moved = saved({}, impostor);
+      // Same host and port as the trusted entry, as an attacker would see it.
+      const { setHostKey } = await import('../db.js');
+      setHostKey(moved, (trusted as { fingerprint: string }).fingerprint);
+      client.trustHostKeys = false;
+      const from = client.messages.length;
+      client.send({ type: 'connect', connection: moved, secret: impostor.password });
+      const asked = await client.next('prompt-host-key');
+      expect(asked.known).toBe((trusted as { fingerprint: string }).fingerprint);
+      expect(asked.fingerprint).not.toBe(asked.known);
+
+      client.send({ type: 'trust-host-key', fingerprint: 'SHA256:something-else' });
+      expect((await client.next('error')).message).toBe('No such host key is awaiting a decision');
+      client.send({ type: 'disconnect' });
+      await client.next('disconnected');
+      await settle();
+      expect(impostor.events.filter((e) => e.startsWith('auth:'))).toEqual([]);
+      expect(client.types().slice(from)).not.toContain('connected');
+    } finally {
+      await impostor.close();
+    }
+  });
+
   it('reports why the session ended when the remote shell exits', async () => {
-    await openSession({ ...base(), authMethod: 'password', password: sshd.password });
+    await openSession(saved(), sshd.password);
     client.type('exit 4\r');
     const msg = await client.next('disconnected');
     expect(msg.reason).toBe('Remote shell exited with code 4');
@@ -292,23 +368,25 @@ describe('session lifecycle and ownership', () => {
     await slow.close();
   });
 
-  const sshConfig = (server: TestSshServer = sshd): ConnectionConfig => ({
-    type: 'ssh',
-    host: '127.0.0.1',
-    port: server.port,
-    username: server.username,
-    authMethod: 'password',
-    password: server.password,
+  /** Connects `c` to `server` with the right password. */
+  const connectTo = (server: TestSshServer = sshd, c: SessionClient = client) => c.send({
+    type: 'connect',
+    connection: saveConnection({ connectionType: 'ssh', host: '127.0.0.1', port: server.port, username: server.username, authMethod: 'password' }),
+    secret: server.password,
   });
+  const openSsh = async (c: SessionClient = client) => {
+    connectTo(sshd, c);
+    await c.next('connected');
+  };
 
   const shellsClosed = (server: TestSshServer = sshd) => server.events.filter((e) => e === 'shell:closed').length;
 
   it('closes the previous shell when a new session replaces it', async () => {
-    await openSession(sshConfig());
-    await openSession(sshConfig());
+    await openSsh();
+    await openSsh();
     await expect.poll(() => shellsClosed()).toBe(1);
 
-    client.send({ type: 'start', commands: 'echo fresh-$((2+2))' });
+    client.start('echo fresh-$((2+2))');
     const prompt = await client.next('prompt-confirm');
     client.send({ type: 'confirm', step: prompt.step });
     await client.next('command-complete');
@@ -316,21 +394,21 @@ describe('session lifecycle and ownership', () => {
   });
 
   it('tells the previous owner when another client takes over', async () => {
-    await openSession(sshConfig());
+    await openSsh();
     other = await SessionClient.connect(app.wsUrl);
-    await openSession(sshConfig(), other);
+    await openSsh(other);
     expect((await client.next('disconnected')).reason).toBe('Replaced by a new connection');
   });
 
   it('ends the session when its socket closes', async () => {
-    await openSession(sshConfig());
+    await openSsh();
     await client.close();
     await expect.poll(() => shellsClosed()).toBe(1);
   });
 
   it('accepts neither commands nor keystrokes from a client that does not own the session', async () => {
-    await openSession(sshConfig());
-    client.send({ type: 'start', commands: 'echo owned-$((3+3))' });
+    await openSsh();
+    client.start('echo owned-$((3+3))');
     const prompt = await client.next('prompt-confirm');
 
     other = await SessionClient.connect(app.wsUrl);
@@ -348,7 +426,7 @@ describe('session lifecycle and ownership', () => {
   });
 
   it('reports a disconnect it was asked for once, not again when the shell closes', async () => {
-    await openSession(sshConfig());
+    await openSsh();
     client.send({ type: 'disconnect' });
     await client.next('disconnected');
     await expect.poll(() => shellsClosed()).toBe(1);
@@ -357,7 +435,7 @@ describe('session lifecycle and ownership', () => {
   });
 
   it('cancels a connection attempt on disconnect', async () => {
-    client.send({ type: 'connect', config: sshConfig(slow) });
+    connectTo(slow);
     await settle(100);
     client.send({ type: 'disconnect' });
     expect((await client.next('disconnected')).reason).toBe('Disconnected by the client');
@@ -367,14 +445,14 @@ describe('session lifecycle and ownership', () => {
   });
 
   it('discards a connection attempt that a newer request superseded', async () => {
-    client.send({ type: 'connect', config: sshConfig(slow) });
-    client.send({ type: 'connect', config: sshConfig() });
+    connectTo(slow);
+    connectTo();
     await client.next('connected');
     await settle(800); // the first attempt would have completed by now
     expect(client.types().filter((t) => t === 'connected')).toHaveLength(1);
     expect(slow.events).not.toContain('shell');
 
-    client.send({ type: 'start', commands: 'echo current-$((5+5))' });
+    client.start('echo current-$((5+5))');
     const prompt = await client.next('prompt-confirm');
     client.send({ type: 'confirm', step: prompt.step });
     await client.next('command-complete');
@@ -382,7 +460,7 @@ describe('session lifecycle and ownership', () => {
   });
 
   it('cancels a connection attempt when its socket closes', async () => {
-    client.send({ type: 'connect', config: sshConfig(slow) });
+    connectTo(slow);
     await settle(100);
     await client.close();
     await settle(800);
@@ -390,6 +468,138 @@ describe('session lifecycle and ownership', () => {
 
     // The slot is free for the next client.
     other = await SessionClient.connect(app.wsUrl);
-    await openSession(sshConfig(), other);
+    await openSsh(other);
+  });
+});
+
+describe('the boundary to the outside', () => {
+  /** An HTTP request with headers fetch() does not allow (Host). */
+  function request(method: string, path: string, headers: Record<string, string> = {}, body?: unknown): Promise<{ status: number; body: string }> {
+    const url = new URL(path, app.baseUrl);
+    return new Promise((resolve, reject) => {
+      const req = http.request(url, { method, headers: { 'content-type': 'application/json', ...headers } }, (res) => {
+        let data = '';
+        res.on('data', (c) => (data += c));
+        res.on('end', () => resolve({ status: res.statusCode!, body: data }));
+      });
+      req.on('error', reject);
+      req.end(body === undefined ? undefined : JSON.stringify(body));
+    });
+  }
+
+  it.each([
+    ['another site', { Origin: 'http://evil.example' }],
+    ['a DNS-rebinding host name', { Host: 'evil.example:3000' }],
+  ])('refuses a session socket from %s', async (_what, headers) => {
+    await expect(SessionClient.connect(app.wsUrl, headers)).rejects.toThrow(/403/);
+  });
+
+  it('refuses an upgrade with a malformed Host header and keeps serving', async () => {
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(new URL('/ws/session', app.baseUrl), {
+        headers: {
+          Host: '[bad',
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        },
+      });
+      req.on('response', (res) => resolve(res.statusCode!));
+      req.on('upgrade', (res) => resolve(res.statusCode!));
+      req.on('error', reject);
+      req.end();
+    });
+    expect(status).toBe(403);
+    expect((await request('GET', '/api/health')).status).toBe(200);
+  });
+
+  it('accepts a session socket from its own page', async () => {
+    const own = await SessionClient.connect(app.wsUrl, { Origin: app.baseUrl });
+    await own.close();
+  });
+
+  it.each([
+    ['another site', { Origin: 'http://evil.example' }],
+    ['a DNS-rebinding host name', { Host: 'evil.example:3000' }],
+  ])('refuses API requests from %s', async (_what, headers) => {
+    expect((await request('GET', '/api/connections', headers)).status).toBe(403);
+    expect((await request('POST', '/api/command-lists', headers, { name: 'x' })).status).toBe(403);
+  });
+
+  it.each([
+    ['not JSON', 'not json', 'Invalid JSON'],
+    ['null', 'null', 'message must be an object'],
+    ['an array', '[]', 'message must be an object'],
+    ['an unknown type', '{"type":"rm -rf"}', 'Unknown message type: rm -rf'],
+    ['start without a list', '{"type":"start"}', 'id must be an integer'],
+    ['a password that is not a string', '{"type":"confirm-with-password","step":1}', 'password is required'],
+    ['an unknown result', '{"type":"resolve","step":1,"result":"maybe"}', 'result must be one of completed, failed'],
+    ['a huge terminal', '{"type":"resize","cols":1000000000,"rows":24}', 'cols must be an integer from 1 to 1000'],
+  ])('answers a message that is %s with an error and keeps serving', async (_what, text, error) => {
+    await openSession(local());
+    client.sendRaw(text);
+    const msg = await client.next('error');
+    expect(msg.message).toContain(error);
+    // The server and the session are still there.
+    client.start('echo alive-$((1+1))');
+    client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
+    await client.next('command-complete');
+    expect(client.loggedOutput()).toContain('alive-2');
+  });
+
+  it('rejects a connection that does not exist', async () => {
+    client.send({ type: 'connect', connection: 424242 });
+    expect((await client.next('error')).message).toBe('Connection failed: No such connection');
+  });
+
+  it('rejects a list that does not exist', async () => {
+    await openSession(local());
+    client.send({ type: 'start', listId: 424242 });
+    expect((await client.next('error')).message).toBe('No such command list');
+  });
+
+  it.each([
+    ['a port that is not a number', { port: 'abc' }, 'port must be an integer from 1 to 65535'],
+    ['a port out of range', { port: 70000 }, 'port must be an integer from 1 to 65535'],
+    ['an unknown auth method', { authMethod: 'weird' }, 'authMethod must be one of password, privateKey'],
+    ['a name that is not a string', { name: { a: 1 } }, 'name must be a string'],
+    ['key authentication without a key', { authMethod: 'privateKey' }, 'privateKey is required'],
+  ])('refuses to save a connection with %s, answering in JSON', async (_what, change, error) => {
+    const res = await request('POST', '/api/connections', {}, {
+      name: 'x', connectionType: 'ssh', host: 'h', port: 22, username: 'u', authMethod: 'password', ...change,
+    });
+    expect(res.status).toBe(400);
+    expect(JSON.parse(res.body)).toEqual({ error: expect.stringContaining(error) });
+  });
+
+  it('answers malformed JSON and unknown ids in JSON, without internals', async () => {
+    const bad = await request('POST', '/api/command-lists', {}, undefined);
+    expect(bad.status).toBe(400);
+    const raw = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.request(new URL('/api/command-lists', app.baseUrl), { method: 'POST', headers: { 'content-type': 'application/json' } }, (res) => {
+        let data = '';
+        res.on('data', (c) => (data += c));
+        res.on('end', () => resolve({ status: res.statusCode!, body: data }));
+      });
+      req.on('error', reject);
+      req.end('{"name":');
+    });
+    expect(raw.status).toBe(400);
+    expect(raw.body).not.toMatch(/at .*\.js/);
+    expect((await request('PUT', '/api/command-lists/424242', {}, { name: 'x' })).status).toBe(404);
+    expect(JSON.parse((await request('GET', '/api/connections/abc')).body)).toEqual({ error: expect.stringContaining('id') });
+  });
+
+  it('never returns a saved private key', async () => {
+    const created = await request('POST', '/api/connections', {}, {
+      name: 'k', connectionType: 'ssh', host: 'h', port: 22, username: 'u', authMethod: 'privateKey', privateKey: 'SECRET-KEY',
+    });
+    expect(created.status).toBe(201);
+    const { id } = JSON.parse(created.body);
+    for (const res of [created, await request('GET', `/api/connections/${id}`), await request('GET', '/api/connections')]) {
+      expect(res.body).not.toContain('SECRET-KEY');
+    }
+    expect(JSON.parse((await request('GET', `/api/connections/${id}`)).body).hasPrivateKey).toBe(true);
   });
 });

@@ -54,14 +54,6 @@ export class LocalShell implements ShellProvider {
     this.pty?.write(typeof data === 'string' ? data : data.toString('utf-8'));
   }
 
-  sendCommand(command: string): void {
-    this.pty?.write(command + '\n');
-  }
-
-  typeCommand(command: string): void {
-    this.pty?.write(command);
-  }
-
   resize(cols: number, rows: number): void {
     this.pty?.resize(cols, rows);
   }
@@ -71,9 +63,5 @@ export class LocalShell implements ShellProvider {
       this.pty.kill();
       this.pty = null;
     }
-  }
-
-  get isConnected(): boolean {
-    return this.pty !== null;
   }
 }

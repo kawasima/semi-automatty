@@ -1,6 +1,6 @@
 import { init, Terminal, FitAddon } from 'ghostty-web';
 import type { ClientMessage, ServerMessage, StepId } from '../../shared/protocol.js';
-import type { ConnectionConfig, SessionState, LogEntry, ParsedCommand, CommandList, CommandListSummary, SavedConnection, SavedConnectionSummary } from '../../shared/types.js';
+import type { SessionState, LogEntry, ParsedCommand, CommandList, CommandListSummary, ConnectionInput, SavedConnection, SavedConnectionSummary } from '../../shared/types.js';
 import { TTS } from './tts.js';
 import { HandGestureDetector } from './hand-gesture.js';
 
@@ -75,7 +75,6 @@ const btnSaveConnection = document.getElementById('btn-save-connection') as HTML
 const passwordDialog = document.getElementById('password-dialog') as HTMLDialogElement;
 const connectPassword = document.getElementById('connect-password') as HTMLInputElement;
 const btnCancelPassword = document.getElementById('btn-cancel-password') as HTMLButtonElement;
-const btnSubmitPassword = document.getElementById('btn-submit-password') as HTMLButtonElement;
 
 // Editor dialog
 const editorDialog = document.getElementById('editor-dialog') as HTMLDialogElement;
@@ -130,8 +129,12 @@ let fitAddon: FitAddon | null = null;
 /** The connection being shown, if any; see RunSession. */
 let current: RunSession | null = null;
 let currentLoadedList: CommandList | null = null;
-let editingConnectionId: number | null = null;
 let currentScreen: 'lists' | 'detail' | 'execution' = 'lists';
+/**
+ * Counts screen changes: a response that arrives after the operator went
+ * somewhere else is dropped instead of replacing what they look at now.
+ */
+let navigation = 0;
 let isEditing = false;
 const tts = new TTS();
 tts.onSpeakStart = () => startLipSync();
@@ -139,88 +142,44 @@ tts.onSpeakEnd = () => stopLipSync();
 const handDetector = new HandGestureDetector();
 let handEnabled = false;
 const logEntries: LogEntry[] = [];
+/** The log pane shows the latest entries; the download has all of them. */
+const MAX_LOG_ROWS = 2000;
 
-// --- REST API: Command Lists ---
+// --- REST API ---
 
-async function apiGetLists(): Promise<CommandListSummary[]> {
-  const res = await fetch('/api/command-lists');
-  return res.json();
-}
-
-async function apiGetList(id: number): Promise<CommandList> {
-  const res = await fetch(`/api/command-lists/${id}`);
-  return res.json();
-}
-
-async function apiCreateList(name: string, content: string): Promise<CommandList> {
-  const res = await fetch('/api/command-lists', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, content }),
+/**
+ * Every request goes through here. A response other than 2xx is an error,
+ * never data: it rejects with the server's message, and the caller's next
+ * step (closing a dialog, leaving edit mode) does not happen.
+ */
+async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   });
-  return res.json();
-}
-
-async function apiUpdateList(id: number, name: string, content: string): Promise<CommandList> {
-  const res = await fetch(`/api/command-lists/${id}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, content }),
-  });
-  return res.json();
-}
-
-async function apiDeleteList(id: number): Promise<void> {
-  await fetch(`/api/command-lists/${id}`, { method: 'DELETE' });
-}
-
-async function apiCopyList(id: number, name: string): Promise<CommandList> {
-  const res = await fetch(`/api/command-lists/${id}/copy`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name }),
-  });
-  return res.json();
-}
-
-// --- REST API: Connections ---
-
-async function apiGetConnections(): Promise<SavedConnectionSummary[]> {
-  const res = await fetch('/api/connections');
-  return res.json();
-}
-
-async function apiGetConnection(id: number): Promise<SavedConnection> {
-  const res = await fetch(`/api/connections/${id}`);
-  return res.json();
-}
-
-async function apiCreateConnection(data: Omit<SavedConnection, 'id' | 'createdAt' | 'updatedAt'>): Promise<SavedConnection> {
-  const res = await fetch('/api/connections', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
-  });
-  return res.json();
-}
-
-async function apiUpdateConnection(id: number, data: Omit<SavedConnection, 'id' | 'createdAt' | 'updatedAt'>): Promise<SavedConnection> {
-  const res = await fetch(`/api/connections/${id}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
-  });
-  return res.json();
-}
-
-async function apiDeleteConnection(id: number): Promise<void> {
-  await fetch(`/api/connections/${id}`, { method: 'DELETE' });
+  if (!res.ok) {
+    const detail = await res.json().then((b: { error?: string }) => b.error, () => undefined);
+    throw new Error(`${method} ${path} failed: ${detail ?? `${res.status} ${res.statusText}`}`);
+  }
+  return (res.status === 204 ? undefined : await res.json()) as T;
 }
 
 // --- Initialization ---
 
 async function bootstrap(): Promise<void> {
+  // Any failure that no caller handled (a request, a load) is shown, not
+  // left in the console while the page looks as if it worked.
+  window.addEventListener('unhandledrejection', (e) => {
+    const message = e.reason instanceof Error ? e.reason.message : String(e.reason);
+    if (currentScreen === 'execution') {
+      addLogEntry({ timestamp: new Date().toISOString(), level: 'error', message });
+    } else {
+      alert(message);
+    }
+  });
   await init();
+  // The container outlives every terminal shown in it.
+  new ResizeObserver(() => fitAddon?.fit()).observe(terminalContainer);
   setupEventListeners();
   showScreen('lists');
   renderListsView();
@@ -244,8 +203,6 @@ function initTerminal(): void {
   terminal.open(terminalContainer);
   fitAddon.fit();
 
-  new ResizeObserver(() => fitAddon?.fit()).observe(terminalContainer);
-
   terminal.onData((data: string) => current?.sendKeys(data));
 
   terminal.onResize(({ cols, rows }: { cols: number; rows: number }) => {
@@ -257,6 +214,7 @@ function initTerminal(): void {
 
 function showScreen(screen: 'lists' | 'detail' | 'execution'): void {
   currentScreen = screen;
+  navigation++;
 
   // Screens
   listScreen.classList.toggle('hidden', screen === 'execution');
@@ -310,17 +268,20 @@ type Pending =
  * Each pending decision is answered at most once: the answer clears it
  * before it is sent, and carries the step it answers, so a late or repeated
  * action (second click, held key, gesture) cannot answer a later decision.
+ *
+ * The session names the saved connection and list; the server loads them.
+ * The secret the operator typed is sent once and not kept.
  */
 class RunSession {
   private readonly ws: WebSocket;
   pending: Pending | null = null;
   ended = false;
 
-  constructor(config: ConnectionConfig, private readonly commands: string) {
+  constructor(connection: number | 'local', secret: string | undefined, private readonly listId: number) {
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     this.ws = new WebSocket(`${protocol}//${location.host}/ws/session`);
     this.ws.binaryType = 'arraybuffer';
-    this.ws.onopen = () => this.send({ type: 'connect', config });
+    this.ws.onopen = () => this.send({ type: 'connect', connection, secret });
     this.ws.onmessage = (event) => {
       if (current !== this || this.ended) return;
       if (event.data instanceof ArrayBuffer) {
@@ -347,11 +308,11 @@ class RunSession {
   approve(): void {
     const p = this.pending;
     if (p?.kind !== 'approval') return;
+    const password = passwordField.value;
     this.pending = null;
     hideDecisionBars();
     if (p.password) {
-      this.send({ type: 'confirm-with-password', step: p.step, password: passwordField.value });
-      passwordField.value = '';
+      this.send({ type: 'confirm-with-password', step: p.step, password });
     } else {
       this.send({ type: 'confirm', step: p.step });
       terminal?.focus();
@@ -394,6 +355,7 @@ class RunSession {
     this.pending = null;
     if (current !== this) return;
     hideDecisionBars();
+    tts.stop();
     if (reason) {
       addLogEntry({ timestamp: new Date().toISOString(), level: 'warn', message: `Session ended: ${reason}` });
       showFinishButton();
@@ -403,8 +365,17 @@ class RunSession {
   private handle(msg: ServerMessage): void {
     switch (msg.type) {
       case 'connected':
-        this.send({ type: 'start', commands: this.commands });
+        this.send({ type: 'start', listId: this.listId });
         break;
+
+      case 'prompt-host-key': {
+        const question = msg.known
+          ? `WARNING: the host key has changed.\n\nTrusted: ${msg.known}\nNow:     ${msg.fingerprint}\n\nThis can mean someone is intercepting the connection. Connect anyway and trust the new key?`
+          : `First connection to this host.\n\nHost key: ${msg.fingerprint}\n\nTrust this key and connect?`;
+        if (confirm(question)) this.send({ type: 'trust-host-key', fingerprint: msg.fingerprint });
+        else this.close();
+        break;
+      }
 
       case 'disconnected':
         this.end(msg.reason);
@@ -434,7 +405,7 @@ class RunSession {
 
       case 'prompt-unresolved':
         this.pending = { kind: 'unresolved', step: msg.step, index: msg.index };
-        showUnresolvedBar(msg.index, msg.waitedMs);
+        showUnresolvedBar(msg);
         break;
 
       case 'command-complete':
@@ -546,8 +517,8 @@ function showConfirmBar(command: ParsedCommand, comments: string[], isPassword: 
   btnSkip.disabled = false;
 }
 
-/** No prompt within the timeout: the operator decides what happened. */
-function showUnresolvedBar(index: number | null, waitedMs: number): void {
+/** The expected prompt did not appear in time: the operator decides what happened. */
+function showUnresolvedBar({ index, expecting, waitedMs }: Extract<ServerMessage, { type: 'prompt-unresolved' }>): void {
   confirmBar.classList.add('hidden');
   unresolvedBar.classList.remove('hidden');
   const seconds = Math.round(waitedMs / 1000);
@@ -555,6 +526,10 @@ function showUnresolvedBar(index: number | null, waitedMs: number): void {
     unresolvedMessage.textContent = `No shell prompt detected after ${seconds} s. If the shell is ready, proceed; the prompt pattern may not match it.`;
     btnMarkCompleted.textContent = 'Proceed';
     btnMarkFailed.textContent = 'Stop the run';
+  } else if (expecting === 'password-prompt') {
+    unresolvedMessage.textContent = `No password prompt for ${seconds} s: the command may still be running, or may not ask for the password. Wait, or decide how it ended.`;
+    btnMarkCompleted.textContent = 'Mark completed';
+    btnMarkFailed.textContent = 'Mark failed';
   } else {
     unresolvedMessage.textContent = `No prompt for ${seconds} s: the command may still be running. Wait, or decide how it ended.`;
     btnMarkCompleted.textContent = 'Mark completed';
@@ -562,8 +537,9 @@ function showUnresolvedBar(index: number | null, waitedMs: number): void {
   }
 }
 
-/** Hides every decision the operator was asked for, and stops watching for gestures. */
+/** Hides every decision the operator was asked for, forgets a typed password, and stops watching for gestures. */
 function hideDecisionBars(): void {
+  passwordField.value = '';
   confirmBar.classList.add('hidden');
   unresolvedBar.classList.add('hidden');
   mascotBubble.classList.add('hidden');
@@ -587,6 +563,7 @@ function addLogEntry(entry: LogEntry): void {
 
   div.appendChild(document.createTextNode(entry.message));
   logList.appendChild(div);
+  while (logList.childElementCount > MAX_LOG_ROWS) logList.firstElementChild!.remove();
   logList.scrollTop = logList.scrollHeight;
 }
 
@@ -630,7 +607,7 @@ function renderCommandPreview(container: HTMLElement, commands: ParsedCommand[])
 // --- Command List Management ---
 
 async function renderListsView(): Promise<void> {
-  const lists = await apiGetLists();
+  const lists = await api<CommandListSummary[]>('GET', '/api/command-lists');
   listsContainer.innerHTML = '';
 
   if (lists.length === 0) {
@@ -642,10 +619,7 @@ async function renderListsView(): Promise<void> {
 
       const info = document.createElement('div');
       info.className = 'list-info';
-      info.addEventListener('click', async () => {
-        const list = await apiGetList(item.id);
-        openDetailView(list);
-      });
+      info.addEventListener('click', () => openList(item.id));
 
       const name = document.createElement('span');
       name.className = 'list-name';
@@ -672,6 +646,12 @@ async function renderListsView(): Promise<void> {
       listsContainer.appendChild(row);
     }
   }
+}
+
+async function openList(id: number): Promise<void> {
+  const seq = ++navigation;
+  const list = await api<CommandList>('GET', `/api/command-lists/${id}`);
+  if (seq === navigation) openDetailView(list);
 }
 
 function openDetailView(list: CommandList): void {
@@ -703,7 +683,7 @@ function exitEditMode(): void {
 async function saveInlineEdit(): Promise<void> {
   if (!currentLoadedList) return;
   const content = detailEditor.value;
-  const list = await apiUpdateList(currentLoadedList.id, currentLoadedList.name, content);
+  const list = await api<CommandList>('PUT', `/api/command-lists/${currentLoadedList.id}`, { name: currentLoadedList.name, content });
   currentLoadedList = list;
   renderCommandPreview(detailCommandList, parseCommandsForPreview(list.content));
   exitEditMode();
@@ -720,7 +700,7 @@ function showContextMenu(item: CommandListSummary, anchor: HTMLElement): void {
   btnCopy.textContent = 'Copy';
   btnCopy.addEventListener('click', async () => {
     menu.remove();
-    await apiCopyList(item.id, `${item.name} - Copy`);
+    await api('POST', `/api/command-lists/${item.id}/copy`, { name: `${item.name} - Copy` });
     await renderListsView();
   });
   menu.appendChild(btnCopy);
@@ -732,7 +712,7 @@ function showContextMenu(item: CommandListSummary, anchor: HTMLElement): void {
   btnDel.addEventListener('click', async () => {
     menu.remove();
     if (confirm(`Delete "${item.name}"?`)) {
-      await apiDeleteList(item.id);
+      await api('DELETE', `/api/command-lists/${item.id}`);
       if (currentLoadedList?.id === item.id) {
         currentLoadedList = null;
         showScreen('lists');
@@ -771,7 +751,7 @@ async function saveNewList(): Promise<void> {
     editorName.focus();
     return;
   }
-  const list = await apiCreateList(name, '');
+  const list = await api<CommandList>('POST', '/api/command-lists', { name, content: '' });
   editorDialog.close();
   openDetailView(list);
   enterEditMode();
@@ -780,7 +760,7 @@ async function saveNewList(): Promise<void> {
 // --- Connection Management ---
 
 async function openConnectionSelectDialog(): Promise<void> {
-  const connections = await apiGetConnections();
+  const connections = await api<SavedConnectionSummary[]>('GET', '/api/connections');
   connectionListContainer.innerHTML = '';
 
   if (connections.length === 0) {
@@ -794,7 +774,7 @@ async function openConnectionSelectDialog(): Promise<void> {
       info.className = 'connection-info';
       info.addEventListener('click', () => {
         connectionSelectDialog.close();
-        startExecution(conn.id);
+        void startExecution(conn);
       });
 
       const name = document.createElement('span');
@@ -816,7 +796,7 @@ async function openConnectionSelectDialog(): Promise<void> {
       btnDel.addEventListener('click', async (e) => {
         e.stopPropagation();
         if (confirm(`Delete connection "${conn.name}"?`)) {
-          await apiDeleteConnection(conn.id);
+          await api('DELETE', `/api/connections/${conn.id}`);
           await openConnectionSelectDialog();
         }
       });
@@ -829,47 +809,23 @@ async function openConnectionSelectDialog(): Promise<void> {
   connectionSelectDialog.showModal();
 }
 
-function openConnectionEditDialog(conn?: SavedConnection): void {
-  const setConnectionType = (type: 'ssh' | 'local') => {
-    const radio = document.querySelector(`input[name="conn-type"][value="${type}"]`) as HTMLInputElement;
-    if (radio) radio.checked = true;
-    connSshFields.classList.toggle('hidden', type !== 'ssh');
-    connLocalFields.classList.toggle('hidden', type !== 'local');
-  };
-
-  if (conn) {
-    connectionEditTitle.textContent = 'Edit Connection';
-    connName.value = conn.name;
-    setConnectionType(conn.connectionType);
-    connHost.value = conn.host;
-    connPort.value = String(conn.port);
-    connUsername.value = conn.username;
-    const authRadio = document.querySelector(`input[name="conn-auth-method"][value="${conn.authMethod}"]`) as HTMLInputElement | null;
-    if (authRadio) authRadio.checked = true;
-    connKeyGroup.classList.toggle('hidden', conn.authMethod !== 'privateKey');
-    connKey.value = conn.privateKey ?? '';
-    connShellPath.value = conn.shellPath ?? '';
-    connWorkingDir.value = conn.workingDir ?? '';
-    connPromptPattern.value = conn.promptPattern ?? '';
-    const skinRadio = document.querySelector(`input[name="conn-skin"][value="${conn.terminalSkin ?? ''}"]`) as HTMLInputElement | null;
-    if (skinRadio) skinRadio.checked = true;
-    editingConnectionId = conn.id;
-  } else {
-    connectionEditTitle.textContent = 'New Connection';
-    connName.value = '';
-    setConnectionType('ssh');
-    connHost.value = '';
-    connPort.value = '22';
-    connUsername.value = '';
-    (document.querySelector('input[name="conn-auth-method"][value="password"]') as HTMLInputElement).checked = true;
-    connKeyGroup.classList.add('hidden');
-    connKey.value = '';
-    connShellPath.value = '';
-    connWorkingDir.value = '';
-    connPromptPattern.value = '';
-    (document.querySelector('input[name="conn-skin"][value=""]') as HTMLInputElement).checked = true;
-    editingConnectionId = null;
-  }
+/** The dialog for a new connection. */
+function openConnectionEditDialog(): void {
+  connectionEditTitle.textContent = 'New Connection';
+  connName.value = '';
+  (document.querySelector('input[name="conn-type"][value="ssh"]') as HTMLInputElement).checked = true;
+  connSshFields.classList.remove('hidden');
+  connLocalFields.classList.add('hidden');
+  connHost.value = '';
+  connPort.value = '22';
+  connUsername.value = '';
+  (document.querySelector('input[name="conn-auth-method"][value="password"]') as HTMLInputElement).checked = true;
+  connKeyGroup.classList.add('hidden');
+  connKey.value = '';
+  connShellPath.value = '';
+  connWorkingDir.value = '';
+  connPromptPattern.value = '';
+  (document.querySelector('input[name="conn-skin"][value=""]') as HTMLInputElement).checked = true;
   connectionEditDialog.showModal();
   connName.focus();
 }
@@ -887,7 +843,7 @@ async function saveConnection(): Promise<void> {
   }
 
   const authMethod = (document.querySelector('input[name="conn-auth-method"]:checked') as HTMLInputElement).value as 'password' | 'privateKey';
-  const data = {
+  const data: ConnectionInput = {
     name,
     connectionType,
     host: connHost.value.trim(),
@@ -901,122 +857,64 @@ async function saveConnection(): Promise<void> {
     terminalSkin: (document.querySelector('input[name="conn-skin"]:checked') as HTMLInputElement).value || undefined,
   };
 
-  if (editingConnectionId !== null) {
-    await apiUpdateConnection(editingConnectionId, data);
-  } else {
-    await apiCreateConnection(data);
-  }
-
+  await api<SavedConnection>('POST', '/api/connections', data);
+  // The key now lives on the server only.
+  connKey.value = '';
   connectionEditDialog.close();
   await openConnectionSelectDialog();
 }
 
 // --- Execution ---
 
-function startLocalShell(): void {
-  const conn: SavedConnection = {
-    id: 0,
-    name: 'Local Shell',
-    connectionType: 'local',
-    host: '',
-    port: 0,
-    username: '',
-    authMethod: 'password',
-    createdAt: '',
-    updatedAt: '',
-  };
-  connectWithConfig(conn);
-}
-
-async function startExecution(connectionId: number): Promise<void> {
-  const conn = await apiGetConnection(connectionId);
-
-  if (conn.connectionType === 'local') {
-    // Local shell: no password needed
-    connectWithConfig(conn);
-    return;
-  }
-
-  if (conn.authMethod === 'password') {
-    // Ask for password
-    connectPassword.value = '';
-    passwordDialog.showModal();
-    connectPassword.focus();
-
-    const doConnect = () => {
-      passwordDialog.close();
+/**
+ * Asks for the connection's password. Resolves with it, or with null when
+ * the dialog is closed any other way (Cancel, Escape). The field is emptied
+ * either way: the password is not kept in the page.
+ */
+function askPassword(): Promise<string | null> {
+  connectPassword.value = '';
+  passwordDialog.returnValue = '';
+  passwordDialog.showModal();
+  connectPassword.focus();
+  return new Promise((resolve) => {
+    passwordDialog.addEventListener('close', () => {
       const password = connectPassword.value;
-      connectWithConfig(conn, password);
-    };
-
-    // One-time handlers
-    const submitHandler = () => {
-      btnSubmitPassword.removeEventListener('click', submitHandler);
-      btnCancelPassword.removeEventListener('click', cancelHandler);
-      connectPassword.removeEventListener('keydown', keyHandler);
-      doConnect();
-    };
-    const cancelHandler = () => {
-      btnSubmitPassword.removeEventListener('click', submitHandler);
-      btnCancelPassword.removeEventListener('click', cancelHandler);
-      connectPassword.removeEventListener('keydown', keyHandler);
-      passwordDialog.close();
-    };
-    const keyHandler = (e: KeyboardEvent) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        submitHandler();
-      }
-    };
-    btnSubmitPassword.addEventListener('click', submitHandler);
-    btnCancelPassword.addEventListener('click', cancelHandler);
-    connectPassword.addEventListener('keydown', keyHandler);
-  } else {
-    connectWithConfig(conn);
-  }
+      connectPassword.value = '';
+      resolve(passwordDialog.returnValue === 'connect' ? password : null);
+    }, { once: true });
+  });
 }
 
-function connectWithConfig(conn: SavedConnection, password?: string): void {
+async function startExecution(conn: SavedConnectionSummary | null): Promise<void> {
+  let secret: string | undefined;
+  if (conn?.connectionType === 'ssh' && conn.authMethod === 'password') {
+    const password = await askPassword();
+    if (password === null) return;
+    secret = password;
+  }
+  if (!currentLoadedList) return;
+
   // Clear previous state
   logEntries.length = 0;
   logList.innerHTML = '';
   btnDownloadLog.disabled = true;
   hideDecisionBars();
 
-  // Apply terminal skin
-  terminalContainer.dataset.skin = conn.terminalSkin || '';
-
-  // Initialize terminal if needed
+  terminalContainer.dataset.skin = conn?.terminalSkin || '';
   initTerminal();
-
-  // Switch to execution screen
   showScreen('execution');
-  headerTitle.textContent = `${currentLoadedList?.name ?? 'Running'} @ ${conn.name}`;
-
+  headerTitle.textContent = `${currentLoadedList.name} @ ${conn?.name ?? 'Local Shell'}`;
   // Fit terminal after screen switch
   setTimeout(() => fitAddon?.fit(), 50);
 
-  // Connect
-  const config: ConnectionConfig = {
-    type: conn.connectionType,
-    host: conn.host,
-    port: conn.port,
-    username: conn.username,
-    authMethod: conn.authMethod,
-    password,
-    privateKey: conn.privateKey,
-    promptPattern: conn.promptPattern,
-    shellPath: conn.shellPath,
-    workingDir: conn.workingDir,
-  };
-
   current?.close();
-  current = new RunSession(config, currentLoadedList?.content ?? '');
+  current = new RunSession(conn?.id ?? 'local', secret, currentLoadedList.id);
 }
 
 function finishExecution(): void {
   current?.close();
   current = null;
+  tts.stop();
 
   // Destroy terminal so a fresh one is created next time
   if (terminal) {
@@ -1079,7 +977,7 @@ function setupEventListeners(): void {
   btnCancelSelect.addEventListener('click', () => connectionSelectDialog.close());
   btnLocalShell.addEventListener('click', () => {
     connectionSelectDialog.close();
-    startLocalShell();
+    void startExecution(null);
   });
   btnNewConnection.addEventListener('click', () => {
     connectionSelectDialog.close();
@@ -1087,6 +985,8 @@ function setupEventListeners(): void {
   });
 
   // Connection edit dialog
+  btnCancelPassword.addEventListener('click', () => passwordDialog.close());
+
   btnCancelConnEdit.addEventListener('click', () => {
     connectionEditDialog.close();
     openConnectionSelectDialog();

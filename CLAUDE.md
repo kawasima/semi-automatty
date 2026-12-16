@@ -43,6 +43,7 @@ Tests never use `data/`: unit/integration tests and E2E use temporary data direc
 - Frontend uses no framework (Vanilla TS + DOM API)
 - UI is built with `document.createElement` + `textContent` (XSS prevention)
 - DB access must always use prepared statements
+- Input from outside the process (request origin, REST bodies, WebSocket messages) is parsed in `server/src/input.ts` before use; handlers get typed values or an `InvalidInput`
 - Server binds to `127.0.0.1` by default (security)
 
 ## Key Files
@@ -55,6 +56,7 @@ Tests never use `data/`: unit/integration tests and E2E use temporary data direc
 | `server/src/local-shell.ts` | Local PTY shell |
 | `server/src/ssh-manager.ts` | SSH connection management |
 | `server/src/db.ts` | SQLite CRUD |
+| `server/src/input.ts` | Origin/Host check and parsers for REST bodies and WebSocket messages |
 | `client/src/main.ts` | Main UI, WebSocket communication, screen navigation |
 | `client/src/hand-gesture.ts` | MediaPipe gesture recognition (thumbs-up) |
 | `client/src/gesture-observation.ts` | Recognizer output to approve / release / uncertain |
@@ -77,6 +79,10 @@ empty lines (ignored)
 
 - `data/` may contain SSH private keys stored in plaintext. Gitignored but handle with care.
 - Single-session design (only one shell session at a time). One WebSocket (`/ws/session`) carries JSON control messages (text frames) and terminal data (binary frames). A session belongs to the socket that created it; a new connect replaces it (also while connecting) and closing that socket ends it
+- The client names the connection and command list by id; the server loads them. Saved private keys are never returned by the API
+- Requests whose Origin is not the server's own, or whose Host is not this machine, get 403 (cross-site WebSocket hijacking, DNS rebinding)
+- An SSH host key other than the trusted one (none on first use) is shown to the operator; the connection waits until it is trusted
 - Answers (confirm, skip, password, resolve) carry the step they answer; the server rejects any other. Keystrokes are ignored while a typed command awaits approval
+- Each command is typed on a cleared line (Ctrl+E, Ctrl+U). A command followed by `*****` ends at a password prompt, any other at the shell prompt
 - The page's CSP limits connections to its own origin: MediaPipe Tasks otherwise posts usage metrics to Google
 - During development, Vite proxies API and WebSocket requests to server (:3000)

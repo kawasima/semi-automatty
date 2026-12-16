@@ -162,15 +162,17 @@
 
   <!-- Password Dialog (shown when connecting with password auth) -->
   <dialog id="password-dialog">
-    <h2>Enter Password</h2>
-    <div class="form-group">
-      <label for="connect-password">Password</label>
-      <input type="password" id="connect-password" />
-    </div>
-    <div class="form-actions">
-      <button type="button" id="btn-cancel-password">Cancel</button>
-      <button type="button" id="btn-submit-password">Connect</button>
-    </div>
+    <form method="dialog">
+      <h2>Enter Password</h2>
+      <div class="form-group">
+        <label for="connect-password">Password</label>
+        <input type="password" id="connect-password" autocomplete="off" />
+      </div>
+      <div class="form-actions">
+        <button type="button" id="btn-cancel-password">Cancel</button>
+        <button type="submit" id="btn-submit-password" value="connect">Connect</button>
+      </div>
+    </form>
   </dialog>
 
   <!-- New Command List Dialog (name only) -->

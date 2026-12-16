@@ -1,3 +1,5 @@
+import type { PromptKind } from '../../shared/types.js';
+
 // Decides whether the shell is waiting for input, from its output.
 //
 // The answer is only as good as text matching can be: a prompt is a line the
@@ -10,10 +12,13 @@
 //   output has been quiet for `quietMs`, so a line that merely looks like a
 //   prompt in the middle of a burst is not taken for one.
 //
-// The same detector serves the first prompt after connecting and the prompt
-// that ends each command.
+// The same detector serves the first prompt after connecting, the prompt
+// that ends each command, and the password prompt a command shows before a
+// password step.
 
 const DEFAULT_PATTERN = /[$#>%]\s*$/;
+/** sudo, su, ssh, passwd and the like: "Password:", "[sudo] password for x:", "x@y's password:". */
+const PASSWORD_PATTERN = /(password|passphrase|パスワード)[^\n]*[:：]\s*$/i;
 const DEFAULT_QUIET_MS = 100;
 /** Enough for the last lines of output; earlier output is irrelevant. */
 const TAIL_LIMIT = 4096;
@@ -51,9 +56,10 @@ export class PromptDetector {
     this.tail = '';
   }
 
-  /** True when output is quiet and ends with a prompt. */
-  atPrompt(): boolean {
-    return this.quiet && endsWithPrompt(stripAnsi(this.tail), this.pattern);
+  /** True when output is quiet and ends with a prompt of this kind. */
+  atPrompt(kind: PromptKind = 'shell-prompt'): boolean {
+    const pattern = kind === 'shell-prompt' ? this.pattern : PASSWORD_PATTERN;
+    return this.quiet && endsWithPrompt(stripAnsi(this.tail), pattern);
   }
 
   dispose(): void {

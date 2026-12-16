@@ -1,24 +1,3 @@
-export interface ConnectionConfig {
-  type: 'ssh' | 'local';
-  promptPattern?: string;
-  // SSH
-  host?: string;
-  port?: number;
-  username?: string;
-  authMethod?: 'password' | 'privateKey';
-  password?: string;
-  privateKey?: string;
-  passphrase?: string;
-  // Local shell
-  shellPath?: string;
-  workingDir?: string;
-  // Display
-  terminalSkin?: string;
-}
-
-/** @deprecated Use ConnectionConfig instead */
-export type SSHConnectionConfig = ConnectionConfig;
-
 export interface ParsedCommand {
   lineNumber: number;
   type: 'command' | 'comment' | 'password' | 'empty';
@@ -37,12 +16,19 @@ export type CommandStatus =
   | 'failed';
 
 /**
- * How a command's end was established. Prompt detection only shows that the
- * shell accepts input again; the command's exit status is not observed.
+ * How a command's end was established: the prompt that was seen, or the
+ * operator's word. A prompt only shows that input is expected again; the
+ * command's exit status is not observed.
  */
 export type CommandOutcome =
-  | { result: 'completed'; basis: 'prompt-returned' }
+  | { result: 'completed'; basis: PromptKind }
   | { result: 'completed' | 'failed'; basis: 'operator' };
+
+/**
+ * What a command is expected to end with: the shell prompt, or, when the
+ * next step is a password, the command asking for it.
+ */
+export type PromptKind = 'shell-prompt' | 'password-prompt';
 
 export interface CommandState {
   command: ParsedCommand;
@@ -87,27 +73,34 @@ export interface CommandListSummary {
   updatedAt: string;
 }
 
-export interface SavedConnection {
-  id: number;
+/** A connection as the operator edits it. Secrets are write-only. */
+export interface ConnectionInput {
   name: string;
   connectionType: 'ssh' | 'local';
   host: string;
   port: number;
   username: string;
   authMethod: 'password' | 'privateKey';
+  /** Omitted on update: the stored key is kept. */
   privateKey?: string;
   promptPattern?: string;
   shellPath?: string;
   workingDir?: string;
   terminalSkin?: string;
+}
+
+/**
+ * A saved connection as the API returns it. The private key never leaves
+ * the server: the client only learns whether one is stored.
+ */
+export interface SavedConnection extends Omit<ConnectionInput, 'privateKey'> {
+  id: number;
+  hasPrivateKey: boolean;
   createdAt: string;
   updatedAt: string;
 }
 
-export interface SavedConnectionSummary {
-  id: number;
-  name: string;
-  connectionType: 'ssh' | 'local';
-  host: string;
-  username: string;
-}
+export type SavedConnectionSummary = Pick<
+  SavedConnection,
+  'id' | 'name' | 'connectionType' | 'host' | 'username' | 'authMethod' | 'terminalSkin'
+>;

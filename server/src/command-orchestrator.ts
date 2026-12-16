@@ -1,4 +1,4 @@
-import type { ParsedCommand, CommandStatus, CommandOutcome, SessionPhase, SessionState } from '../../shared/types.js';
+import type { ParsedCommand, CommandStatus, CommandOutcome, PromptKind, SessionPhase, SessionState } from '../../shared/types.js';
 import type { ServerMessage, StepId } from '../../shared/protocol.js';
 import { parseCommandList } from './command-parser.js';
 import type { ShellProvider } from './shell-provider.js';
@@ -14,17 +14,27 @@ import { Logger } from './logger.js';
 // twice) refers to a step that is no longer pending and is rejected instead of
 // acting on whatever is pending now.
 //
-// The end of a command is observed, never assumed. When no prompt appears
-// within the timeout, the run does not type the next command (it would go to
-// the stdin of a command that may still be running); it asks the operator.
+// The end of a command is observed, never assumed. What ends it depends on
+// the step after it: a command followed by a password step ends when it asks
+// for the password, any other when the shell prompt returns. When the
+// expected prompt does not appear within the timeout, the run does not send
+// the next step (it would go to whatever is reading input now); it asks the
+// operator.
+//
+// The run owns the shell's input line while it types a command: it clears the
+// line first, so keys typed while the previous command ran cannot become part
+// of the command the operator approves.
+
+/** Ctrl+E (end of line) then Ctrl+U (erase to the start): an empty line in readline, zsh, fish and a tty in canonical mode. */
+const CLEAR_LINE = '\x05\x15';
 
 type RunState =
   | { kind: 'ready' }
   | { kind: 'awaiting-prompt'; timer: ReturnType<typeof setTimeout> }
   | { kind: 'awaiting-approval'; step: StepId; index: number; password: boolean }
-  | { kind: 'executing'; index: number; timer: ReturnType<typeof setTimeout> }
-  /** No prompt seen in time. `index` is null while waiting for the first prompt. */
-  | { kind: 'unresolved'; step: StepId; index: number | null }
+  | { kind: 'executing'; index: number; expecting: PromptKind; timer: ReturnType<typeof setTimeout> }
+  /** The expected prompt was not seen in time. `index` is null while waiting for the first prompt. */
+  | { kind: 'unresolved'; step: StepId; index: number | null; expecting: PromptKind }
   | { kind: 'finished'; phase: 'completed' | 'failed' | 'aborted' };
 
 export interface OrchestratorOptions {
@@ -78,7 +88,7 @@ export class CommandOrchestrator {
     const count = this.commands.filter((c) => c.type === 'command' || c.type === 'password').length;
     this.logger.log('info', `Loaded ${count} commands`);
     this.logger.log('info', 'Migration execution started, waiting for shell prompt...');
-    this.state = { kind: 'awaiting-prompt', timer: this.promptTimer(null) };
+    this.state = { kind: 'awaiting-prompt', timer: this.promptTimer(null, 'shell-prompt') };
     this.broadcastState();
     // The prompt may already be on screen.
     this.onOutputQuiet();
@@ -101,8 +111,7 @@ export class CommandOrchestrator {
   skip(step: StepId): void {
     const s = this.state;
     if (s.kind !== 'awaiting-approval' || s.step !== step) return this.rejectStep(step);
-    // Clear the typed command from the shell's line (Ctrl+U).
-    if (!s.password) this.shell.write('\x15');
+    if (!s.password) this.shell.write(CLEAR_LINE);
     this.statuses[s.index] = 'skipped';
     this.logger.log('info', `Skipped: ${this.commands[s.index].content} (line ${this.commands[s.index].lineNumber})`);
     this.currentIndex = s.index + 1;
@@ -129,7 +138,7 @@ export class CommandOrchestrator {
   abort(): void {
     const s = this.state;
     if (s.kind === 'finished') return;
-    if (s.kind === 'awaiting-approval' && !s.password) this.shell.write('\x15');
+    if (s.kind === 'awaiting-approval' && !s.password) this.shell.write(CLEAR_LINE);
     this.logger.log('warn', 'Migration aborted by user');
     this.finish('aborted');
   }
@@ -144,45 +153,55 @@ export class CommandOrchestrator {
   private execute(index: number, line: string): void {
     // Only what the shell prints after this Enter can end the command.
     this.detector.reset();
-    this.shell.sendCommand(line);
+    this.shell.write(`${line}\n`);
     this.statuses[index] = 'executing';
-    this.state = { kind: 'executing', index, timer: this.promptTimer(index) };
+    const expecting = this.expectedPrompt(index);
+    this.state = { kind: 'executing', index, expecting, timer: this.promptTimer(index, expecting) };
     this.broadcastState();
+  }
+
+  /** What ends step `index`: the next step's password prompt, or the shell prompt. */
+  private expectedPrompt(index: number): PromptKind {
+    const next = this.commands.slice(index + 1).find((c) => c.type === 'command' || c.type === 'password');
+    return next?.type === 'password' ? 'password-prompt' : 'shell-prompt';
   }
 
   private onOutputQuiet(): void {
     const s = this.state;
-    const waitingForFirstPrompt = s.kind === 'awaiting-prompt' || (s.kind === 'unresolved' && s.index === null);
-    const waitingForCompletion = s.kind === 'executing' || (s.kind === 'unresolved' && s.index !== null);
-    if (!waitingForFirstPrompt && !waitingForCompletion) return;
-    if (!this.detector.atPrompt()) return;
+    const waiting =
+      s.kind === 'awaiting-prompt' ? { index: null, expecting: 'shell-prompt' as const } :
+      s.kind === 'executing' || s.kind === 'unresolved' ? s :
+      null;
+    if (!waiting || !this.detector.atPrompt(waiting.expecting)) return;
 
-    if (waitingForFirstPrompt) {
+    if (waiting.index === null) {
       this.logger.log('info', 'Shell prompt detected, starting commands');
       this.advance();
     } else {
-      this.complete((s as { index: number }).index, { result: 'completed', basis: 'prompt-returned' });
+      this.complete(waiting.index, { result: 'completed', basis: waiting.expecting });
     }
   }
 
-  private promptTimer(index: number | null): ReturnType<typeof setTimeout> {
-    return setTimeout(() => this.onPromptTimeout(index), this.promptTimeoutMs);
+  private promptTimer(index: number | null, expecting: PromptKind): ReturnType<typeof setTimeout> {
+    return setTimeout(() => this.onPromptTimeout(index, expecting), this.promptTimeoutMs);
   }
 
-  private onPromptTimeout(index: number | null): void {
+  private onPromptTimeout(index: number | null, expecting: PromptKind): void {
     const s = this.state;
     const stillWaiting =
       (index === null && s.kind === 'awaiting-prompt') || (s.kind === 'executing' && s.index === index);
     if (!stillWaiting) return;
     const step = ++this.lastStep;
-    this.state = { kind: 'unresolved', step, index };
+    this.state = { kind: 'unresolved', step, index, expecting };
+    const seconds = this.promptTimeoutMs / 1000;
     if (index === null) {
-      this.logger.log('warn', `No shell prompt detected within ${this.promptTimeoutMs / 1000} s. Check the prompt pattern.`);
+      this.logger.log('warn', `No shell prompt detected within ${seconds} s. Check the prompt pattern.`);
     } else {
       this.statuses[index] = 'unresolved';
-      this.logger.log('warn', `No prompt within ${this.promptTimeoutMs / 1000} s after: ${this.commands[index].content}. It may still be running.`);
+      const what = expecting === 'password-prompt' ? 'password prompt' : 'prompt';
+      this.logger.log('warn', `No ${what} within ${seconds} s after: ${this.commands[index].content}. It may still be running.`);
     }
-    this.sendControl({ type: 'prompt-unresolved', step, index, waitedMs: this.promptTimeoutMs });
+    this.sendControl({ type: 'prompt-unresolved', step, index, expecting, waitedMs: this.promptTimeoutMs });
     this.broadcastState();
   }
 
@@ -200,9 +219,9 @@ export class CommandOrchestrator {
     this.statuses[index] = 'completed';
     this.logger.log(
       'info',
-      outcome.basis === 'prompt-returned'
-        ? `Command completed (line ${line}): shell prompt returned; exit status not checked`
-        : `Command completed (line ${line}): marked by the operator`,
+      outcome.basis === 'shell-prompt' ? `Command completed (line ${line}): shell prompt returned; exit status not checked` :
+      outcome.basis === 'password-prompt' ? `Command is asking for the password (line ${line})` :
+      `Command completed (line ${line}): marked by the operator`,
     );
     this.sendControl({ type: 'command-complete', index, outcome });
     this.currentIndex = index + 1;
@@ -235,8 +254,8 @@ export class CommandOrchestrator {
         this.sendControl({ type: 'prompt-password', step, command: cmd, comments });
         this.logger.log('info', `Password input requested (line ${cmd.lineNumber})`);
       } else {
-        // Type the command without Enter, for the operator to review.
-        this.shell.typeCommand(cmd.content);
+        // Type the command without Enter, on an empty line, for the operator to review.
+        this.shell.write(CLEAR_LINE + cmd.content);
         this.logger.log('command', `Typed: ${cmd.content}`);
         this.state = { kind: 'awaiting-approval', step, index, password: false };
         this.sendControl({ type: 'prompt-confirm', step, command: cmd, comments });

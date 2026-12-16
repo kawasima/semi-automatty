@@ -1,13 +1,14 @@
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import type { Server, IncomingMessage } from 'http';
 import type { ClientMessage, ServerMessage } from '../../shared/protocol.js';
-import type { ConnectionConfig } from '../../shared/types.js';
 import type { ShellProvider } from './shell-provider.js';
 import { SSHManager } from './ssh-manager.js';
 import { LocalShell } from './local-shell.js';
 import { CommandOrchestrator } from './command-orchestrator.js';
 import { PromptDetector } from './prompt-detector.js';
 import { Logger } from './logger.js';
+import { getConnection, getList, setHostKey } from './db.js';
+import { clientMessage, isOwnOrigin } from './input.js';
 
 // One shell session at a time, driven by one WebSocket (/ws/session).
 //
@@ -20,6 +21,11 @@ import { Logger } from './logger.js';
 // it, terminal data travels on the same socket, and the session ends when the
 // socket closes. Every resource of a session is acquired as one step: if any
 // part fails, what was already acquired is released.
+//
+// A client names the saved connection and command list; what is connected to
+// and run comes from the database. An SSH host key that is not the one
+// trusted for the connection is shown to the operator, and the connection
+// waits until it is trusted (and saved) or the attempt is cancelled.
 
 interface Session {
   shell: ShellProvider;
@@ -29,19 +35,31 @@ interface Session {
 
 type Slot =
   | { kind: 'none' }
-  | { kind: 'connecting'; owner: WebSocket; cancel: AbortController }
+  | {
+      kind: 'connecting';
+      owner: WebSocket;
+      cancel: AbortController;
+      /** A host key the operator was asked about; `trust` continues the handshake. */
+      hostKey: { fingerprint: string; trust: () => void } | null;
+    }
   | { kind: 'open'; owner: WebSocket; session: Session };
 
 const COLS = 80;
 const ROWS = 24;
+/** Control messages and keystrokes are small; a paste is the largest. */
+const MAX_MESSAGE_BYTES = 64 * 1024;
 
-export function setupWebSocket(httpServer: Server): void {
-  const wss = new WebSocketServer({ noServer: true });
+export function setupWebSocket(httpServer: Server, options: { host: string; promptTimeoutMs?: number }): void {
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
 
   httpServer.on('upgrade', (req: IncomingMessage, socket, head) => {
-    const url = new URL(req.url!, `http://${req.headers.host}`);
-    if (url.pathname !== '/ws/session') {
+    if (req.url?.split('?')[0] !== '/ws/session') {
       socket.destroy();
+      return;
+    }
+    // A page from another site must not drive a shell (see isOwnOrigin).
+    if (!isOwnOrigin(req, options.host)) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
@@ -69,14 +87,14 @@ export function setupWebSocket(httpServer: Server): void {
     if (notifyOwner && current.kind !== 'none') send(current.owner, { type: 'disconnected', reason });
   };
 
-  const connect = async (owner: WebSocket, config: ConnectionConfig): Promise<void> => {
+  const connect = async (owner: WebSocket, msg: Extract<ClientMessage, { type: 'connect' }>): Promise<void> => {
     // Only one shell at a time: a new request replaces the current one.
     if (slot.kind !== 'none') {
       console.log('[session] Replacing the current session');
       release('Replaced by a new connection', slot.owner !== owner);
     }
     const cancel = new AbortController();
-    const attempt: Slot = { kind: 'connecting', owner, cancel };
+    const attempt: Extract<Slot, { kind: 'connecting' }> = { kind: 'connecting', owner, cancel, hostKey: null };
     slot = attempt;
 
     let session: Session | null = null;
@@ -90,8 +108,10 @@ export function setupWebSocket(httpServer: Server): void {
     let shell: ShellProvider | null = null;
 
     try {
+      const saved = msg.connection === 'local' ? null : getConnection(msg.connection);
+      if (msg.connection !== 'local' && !saved) throw new Error('No such connection');
       // Validates the prompt pattern before anything is opened.
-      detector = new PromptDetector(config.promptPattern);
+      detector = new PromptDetector(saved?.promptPattern);
       const prompt = detector;
 
       const onData = (data: Buffer) => {
@@ -115,26 +135,47 @@ export function setupWebSocket(httpServer: Server): void {
         if (current()) send(owner, { type: 'error', message: err.message });
       };
 
-      if (config.type === 'local') {
+      if (!saved || saved.connectionType === 'local') {
         const local = new LocalShell(onData, onClose, onError);
         shell = local;
-        local.start(config.shellPath, config.workingDir, COLS, ROWS);
+        local.start(saved?.shellPath, saved?.workingDir, COLS, ROWS);
       } else {
         const ssh = new SSHManager(onData, onClose, onError);
         shell = ssh;
-        await ssh.connect(config, COLS, ROWS, cancel.signal);
+        const known = saved.hostKey ?? null;
+        const verifyHostKey = (fingerprint: string): Promise<boolean> => {
+          if (fingerprint === known) return Promise.resolve(true);
+          return new Promise((resolve) => {
+            attempt.hostKey = {
+              fingerprint,
+              trust: () => {
+                setHostKey(saved.id, fingerprint);
+                logger.log('info', `Trusted host key ${fingerprint}`);
+                resolve(true);
+              },
+            };
+            cancel.signal.addEventListener('abort', () => resolve(false), { once: true });
+            logger.log('warn', known ? `Host key changed: was ${known}, now ${fingerprint}` : `Unknown host key ${fingerprint}`);
+            send(owner, { type: 'prompt-host-key', fingerprint, known });
+          });
+        };
+        const password = saved.authMethod === 'password' ? msg.secret : undefined;
+        const passphrase = saved.authMethod === 'privateKey' ? msg.secret : undefined;
+        await ssh.connect({ ...saved, password, passphrase }, verifyHostKey, COLS, ROWS, cancel.signal);
       }
       if (slot !== attempt) throw new Error('Connection cancelled');
 
       session = {
         shell,
-        orchestrator: new CommandOrchestrator(shell, detector, (msg) => current() && send(owner, msg), logger),
+        orchestrator: new CommandOrchestrator(shell, detector, (out) => current() && send(owner, out), logger, {
+          promptTimeoutMs: options.promptTimeoutMs,
+        }),
         logger,
       };
       slot = { kind: 'open', owner, session };
-      logger.log('info', config.type === 'local'
+      logger.log('info', !saved || saved.connectionType === 'local'
         ? 'Local shell started'
-        : `Connected to ${config.host}:${config.port} as ${config.username}`);
+        : `Connected to ${saved.host}:${saved.port} as ${saved.username}`);
       send(owner, { type: 'connected' });
     } catch (err) {
       shell?.disconnect();
@@ -169,16 +210,18 @@ export function setupWebSocket(httpServer: Server): void {
         return;
       }
 
-      let msg: ClientMessage;
+      // A malformed or unexpected message is answered, never thrown: an
+      // exception here would end the server and every session with it.
       try {
-        msg = JSON.parse(raw.toString());
-      } catch {
-        send(ws, { type: 'error', message: 'Invalid JSON' });
-        return;
+        handle(clientMessage(raw.toString()));
+      } catch (err) {
+        send(ws, { type: 'error', message: (err as Error).message });
       }
+    });
 
+    const handle = (msg: ClientMessage): void => {
       if (msg.type === 'connect') {
-        void connect(ws, msg.config);
+        void connect(ws, msg);
         return;
       }
       if (msg.type === 'disconnect') {
@@ -188,20 +231,28 @@ export function setupWebSocket(httpServer: Server): void {
         }
         return;
       }
+      if (msg.type === 'trust-host-key') {
+        const s = owned();
+        if (s?.kind !== 'connecting' || s.hostKey?.fingerprint !== msg.fingerprint) {
+          throw new Error('No such host key is awaiting a decision');
+        }
+        s.hostKey.trust();
+        s.hostKey = null;
+        return;
+      }
 
       const session = ownSession();
       if (!session) {
-        send(ws, {
-          type: 'error',
-          message: slot.kind === 'none' || slot.owner === ws ? 'Not connected' : 'Session is owned by another client',
-        });
-        return;
+        throw new Error(slot.kind === 'none' || slot.owner === ws ? 'Not connected' : 'Session is owned by another client');
       }
       const { orchestrator, shell } = session;
       switch (msg.type) {
-        case 'start':
-          orchestrator.start(msg.commands);
+        case 'start': {
+          const list = getList(msg.listId);
+          if (!list) throw new Error('No such command list');
+          orchestrator.start(list.content);
           break;
+        }
         case 'confirm':
           orchestrator.confirm(msg.step);
           break;
@@ -218,14 +269,10 @@ export function setupWebSocket(httpServer: Server): void {
           orchestrator.abort();
           break;
         case 'resize':
-          if (Number.isInteger(msg.cols) && Number.isInteger(msg.rows) && msg.cols > 0 && msg.rows > 0) {
-            shell.resize(msg.cols, msg.rows);
-          }
+          shell.resize(msg.cols, msg.rows);
           break;
-        default:
-          send(ws, { type: 'error', message: `Unknown message type: ${(msg as { type: string }).type}` });
       }
-    });
+    };
 
     ws.on('error', (err) => {
       console.error('[session] Socket error:', err.message);

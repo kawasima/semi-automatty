@@ -1,9 +1,13 @@
-import type { ConnectionConfig, ParsedCommand, SessionState, LogEntry, CommandOutcome } from './types.js';
+import type { ParsedCommand, SessionState, LogEntry, CommandOutcome, PromptKind } from './types.js';
 
 // One WebSocket per browser session, at /ws/session. Text frames carry the
 // JSON messages below; binary frames carry terminal data (shell output from
 // the server, keystrokes from the client). Control and terminal traffic share
 // one socket, so they share one owner and end together.
+//
+// The client names what it wants by id; the server loads the connection and
+// the command list itself. Nothing the server runs or connects with comes
+// from a message, except the secrets the operator types.
 
 /**
  * Identifies one decision the server asked for (an approval, a password, or
@@ -15,10 +19,17 @@ export type StepId = number;
 
 // Client -> Server
 export type ClientMessage =
-  | { type: 'connect'; config: ConnectionConfig }
+  /**
+   * `connection` is a saved connection's id, or 'local' for the default
+   * local shell. `secret` is the SSH password, or the private key's
+   * passphrase.
+   */
+  | { type: 'connect'; connection: number | 'local'; secret?: string }
+  /** Trusts the host key the server asked about; the fingerprint names it. */
+  | { type: 'trust-host-key'; fingerprint: string }
   | { type: 'disconnect' }
-  /** Loads the commands and starts the run. Valid once, after `connected`. */
-  | { type: 'start'; commands: string }
+  /** Loads the saved command list and starts the run. Valid once, after `connected`. */
+  | { type: 'start'; listId: number }
   | { type: 'confirm'; step: StepId }
   | { type: 'confirm-with-password'; step: StepId; password: string }
   | { type: 'skip'; step: StepId }
@@ -31,14 +42,21 @@ export type ClientMessage =
 export type ServerMessage =
   | { type: 'state-update'; state: SessionState }
   | { type: 'log'; entry: LogEntry }
+  /**
+   * The SSH host presented a key other than the one trusted for this
+   * connection (`known` is null on the first connection). The connection
+   * waits for `trust-host-key` or `disconnect`.
+   */
+  | { type: 'prompt-host-key'; fingerprint: string; known: string | null }
   | { type: 'prompt-confirm'; step: StepId; command: ParsedCommand; comments: string[] }
   | { type: 'prompt-password'; step: StepId; command: ParsedCommand; comments: string[] }
   /**
-   * No shell prompt was seen within the timeout. `index` is the command
-   * that may still be running, or null while waiting for the first prompt.
-   * The run waits for the operator (or for the prompt, if it still appears).
+   * The expected prompt was not seen within the timeout. `index` is the
+   * command that may still be running, or null while waiting for the first
+   * prompt. The run waits for the operator (or for the prompt, if it still
+   * appears).
    */
-  | { type: 'prompt-unresolved'; step: StepId; index: number | null; waitedMs: number }
+  | { type: 'prompt-unresolved'; step: StepId; index: number | null; expecting: PromptKind; waitedMs: number }
   | { type: 'command-complete'; index: number; outcome: CommandOutcome }
   | { type: 'session-complete' }
   | { type: 'error'; message: string }

@@ -15,10 +15,10 @@ if (failures.length > 0) {
 
 initDB(config.dataDir);
 
-const app = createApp({ clientDistDir: config.clientDistDir });
+const app = createApp({ clientDistDir: config.clientDistDir, host: config.host });
 const httpServer = http.createServer(app);
 
-setupWebSocket(httpServer);
+setupWebSocket(httpServer, { host: config.host });
 
 httpServer.listen(config.port, config.host, () => {
   const address = httpServer.address();
