@@ -14,7 +14,9 @@ const OUT_DIR = resolve(import.meta.dirname, '../docs/screenshots');
 
 async function startServer(): Promise<ChildProcess> {
   const server = spawn('node', [resolve(import.meta.dirname, '../e2e/support/start-server.mjs')], {
-    env: { ...process.env, PORT: String(PORT) },
+    // The local shell is /bin/sh with a fixed prompt, so the screenshots do
+    // not show the developer's shell, user name or host name.
+    env: { ...process.env, PORT: String(PORT), SHELL: '/bin/sh', PS1: '$ ', ENV: '' },
     stdio: 'inherit',
   });
   const deadline = Date.now() + 30_000;

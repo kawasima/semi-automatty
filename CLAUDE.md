@@ -49,13 +49,15 @@ Tests never use `data/`: unit/integration tests and E2E use temporary data direc
 
 | File | Role |
 | --------- | ------ |
-| `server/src/command-orchestrator.ts` | Command execution control (prompt detection, step execution) |
-| `server/src/ws-handler.ts` | WebSocket connection and session management |
+| `server/src/command-orchestrator.ts` | Run state machine: approval, execution, unresolved steps |
+| `server/src/prompt-detector.ts` | Prompt detection (quiet period, then the last line must match) |
+| `server/src/ws-handler.ts` | The `/ws/session` socket and session ownership (`none`/`connecting`/`open`) |
 | `server/src/local-shell.ts` | Local PTY shell |
 | `server/src/ssh-manager.ts` | SSH connection management |
 | `server/src/db.ts` | SQLite CRUD |
 | `client/src/main.ts` | Main UI, WebSocket communication, screen navigation |
 | `client/src/hand-gesture.ts` | MediaPipe gesture recognition (thumbs-up) |
+| `client/src/gesture-observation.ts` | Recognizer output to approve / release / uncertain |
 | `client/src/approval-gate.ts` | When a recognized gesture becomes an approval |
 | `server/src/config.ts` | Paths, port and data directory |
 | `server/src/runtime-check.ts` | Native module self-check |
@@ -74,5 +76,7 @@ empty lines (ignored)
 ## Notes
 
 - `data/` may contain SSH private keys stored in plaintext. Gitignored but handle with care.
-- Single-session design (only one shell session at a time). A session belongs to the control WebSocket that created it; a new connect replaces it and closing that socket ends it
+- Single-session design (only one shell session at a time). One WebSocket (`/ws/session`) carries JSON control messages (text frames) and terminal data (binary frames). A session belongs to the socket that created it; a new connect replaces it (also while connecting) and closing that socket ends it
+- Answers (confirm, skip, password, resolve) carry the step they answer; the server rejects any other. Keystrokes are ignored while a typed command awaits approval
+- The page's CSP limits connections to its own origin: MediaPipe Tasks otherwise posts usage metrics to Google
 - During development, Vite proxies API and WebSocket requests to server (:3000)
