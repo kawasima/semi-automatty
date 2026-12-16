@@ -1057,6 +1057,13 @@ function setupEventListeners(): void {
     if (!handEnabled) {
       try {
         await handDetector.init();
+        // What the camera currently sees, for the operator (tooltip) and
+        // for tests (data attribute).
+        handDetector.onRecognized = (gesture) => {
+          const label = gesture ? gesture.category : 'None';
+          btnHandToggle.dataset.gesture = label;
+          btnHandToggle.title = `Hand gesture: ${gesture ? `${label} (${gesture.score.toFixed(2)})` : 'no hand'}`;
+        };
         handDetector.onThumbsUp = () => {
           if (isWaitingForConfirm && !isPasswordPrompt) {
             btnConfirm.click();

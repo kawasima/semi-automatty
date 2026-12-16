@@ -58,8 +58,9 @@ export const logList = (page: Page): Locator => page.locator('#log-list');
 export const commandItem = (page: Page, text: string): Locator =>
   page.locator('#command-list .cmd-item', { hasText: text });
 
-/** Turns on hand gesture approval and waits until the recognizer runs. */
+/** Turns on hand gesture approval (recording what it recognizes) and waits until the recognizer runs. */
 export async function enableHand(page: Page): Promise<void> {
+  await recordGestures(page);
   const toggle = page.locator('#btn-hand-toggle');
   await toggle.click();
   // Loads the Wasm runtime and model, then opens the camera.
@@ -82,13 +83,59 @@ export function fakeCamera(video: GestureVideo): string[] {
  */
 export const cameraTest = base.extend<{ cameraVideo: GestureVideo; cameraPage: Page }>({
   cameraVideo: ['thumbCycle', { option: true }],
-  cameraPage: async ({ playwright, cameraVideo, baseURL }, use) => {
+  cameraPage: async ({ playwright, cameraVideo, baseURL }, use, testInfo) => {
     const browser = await playwright.chromium.launch({ args: fakeCamera(cameraVideo) });
     try {
       const context = await browser.newContext({ baseURL });
-      await use(await context.newPage());
+      const page = await context.newPage();
+      await use(page);
+      // Report what the recognizer saw, so a failure can be told apart:
+      // no frames, slow frames, or frames classified differently.
+      const record = await recordedGestures(page).catch(() => null);
+      if (record) {
+        await testInfo.attach('recognized-gestures', { body: JSON.stringify(record, null, 2), contentType: 'application/json' });
+        if (testInfo.status !== testInfo.expectedStatus) console.log(`[${cameraVideo}] recognized: ${JSON.stringify(record)}`);
+      }
     } finally {
       await browser.close();
     }
   },
 });
+
+export interface GestureRecord {
+  /** Frames per recognized category ("None" when no hand was found). */
+  counts: Record<string, number>;
+  frames: number;
+  medianGapMs: number | null;
+  maxGapMs: number | null;
+}
+
+/**
+ * Starts recording what the gesture recognizer reports for each processed
+ * frame (exposed on the Hand button as data-gesture). Call before enableHand.
+ */
+export async function recordGestures(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const w = window as unknown as { __gestures: Array<[number, string]> };
+    w.__gestures = [];
+    const button = document.getElementById('btn-hand-toggle')!;
+    new MutationObserver(() => {
+      w.__gestures.push([performance.now(), button.dataset.gesture ?? '']);
+    }).observe(button, { attributes: true, attributeFilter: ['data-gesture'] });
+  });
+}
+
+export async function recordedGestures(page: Page): Promise<GestureRecord> {
+  return page.evaluate(() => {
+    const g = (window as unknown as { __gestures?: Array<[number, string]> }).__gestures ?? [];
+    const counts: Record<string, number> = {};
+    for (const [, c] of g) counts[c] = (counts[c] ?? 0) + 1;
+    const gaps = g.slice(1).map(([t], i) => Math.round(t - g[i][0])).sort((a, b) => a - b);
+    return {
+      counts,
+      frames: g.length,
+      medianGapMs: gaps.length ? gaps[Math.floor(gaps.length / 2)] : null,
+      maxGapMs: gaps.length ? gaps[gaps.length - 1] : null,
+    };
+  });
+}

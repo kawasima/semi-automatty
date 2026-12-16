@@ -28,6 +28,8 @@ export class HandGestureDetector {
   private readonly gate = new ApprovalGate();
 
   onThumbsUp?: () => void;
+  /** Called for every processed frame with the top gesture, if any. */
+  onRecognized?: (gesture: { category: string; score: number } | null) => void;
 
   async init(): Promise<void> {
     if (this.recognizer) return;
@@ -116,6 +118,7 @@ export class HandGestureDetector {
       const now = performance.now();
       const result = recognizer.recognizeForVideo(video, now);
       const top = result.gestures[0]?.[0];
+      this.onRecognized?.(top ? { category: top.categoryName, score: top.score } : null);
       const present = top?.categoryName === APPROVE_GESTURE && top.score >= MIN_SCORE;
       if (this.gate.observe(present, now)) {
         this.onThumbsUp?.();
