@@ -1,0 +1,155 @@
+import os from 'os';
+import { timingSafeEqual } from 'crypto';
+import ssh2, { type AuthContext, type Connection, type PseudoTtyInfo } from 'ssh2';
+import pty, { type IPty } from 'node-pty';
+
+const { Server, utils } = ssh2;
+
+/**
+ * A real SSH server running in-process, for integration tests.
+ *
+ * It speaks the SSH protocol through ssh2's server implementation and serves
+ * interactive shells on a real PTY (node-pty), so a client sees the same
+ * sequence as against sshd: authentication, PTY request, shell, output and
+ * close. No external sshd or container is needed.
+ */
+export interface TestSshServer {
+  port: number;
+  username: string;
+  password: string;
+  /** OpenSSH-format private key accepted for publickey authentication. */
+  clientPrivateKey: string;
+  /** Protocol-level events, in order: auth results, pty, shell, close. */
+  events: string[];
+  close(): Promise<void>;
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
+
+export async function startTestSshServer(
+  options: { username?: string; password?: string } = {},
+): Promise<TestSshServer> {
+  const username = options.username ?? 'tester';
+  const password = options.password ?? 'correct-horse';
+  const hostKey = utils.generateKeyPairSync('ed25519');
+  const clientKey = utils.generateKeyPairSync('ed25519');
+  const allowedKey = utils.parseKey(clientKey.public);
+  if (allowedKey instanceof Error) throw allowedKey;
+  const allowedPub = allowedKey.getPublicSSH();
+
+  const events: string[] = [];
+  const terms = new Set<IPty>();
+  const clients = new Set<Connection>();
+
+  const server = new Server({ hostKeys: [hostKey.private] }, (client) => {
+    clients.add(client);
+    client.on('close', () => clients.delete(client));
+    client.on('authentication', (ctx: AuthContext) => {
+      if (!safeEqual(ctx.username, username)) {
+        events.push(`auth:${ctx.method}:rejected`);
+        return ctx.reject();
+      }
+      if (ctx.method === 'password') {
+        if (safeEqual(ctx.password, password)) {
+          events.push('auth:password:ok');
+          return ctx.accept();
+        }
+        events.push('auth:password:rejected');
+        return ctx.reject();
+      }
+      if (ctx.method === 'publickey') {
+        const sameKey =
+          ctx.key.algo === allowedKey.type && Buffer.compare(ctx.key.data, allowedPub) === 0;
+        if (!sameKey) {
+          events.push('auth:publickey:rejected');
+          return ctx.reject();
+        }
+        // First round only asks whether the key is acceptable; the second
+        // round carries a signature that must verify.
+        if (ctx.signature) {
+          if (allowedKey.verify(ctx.blob!, ctx.signature, ctx.hashAlgo) !== true) {
+            events.push('auth:publickey:bad-signature');
+            return ctx.reject();
+          }
+          events.push('auth:publickey:ok');
+        }
+        return ctx.accept();
+      }
+      return ctx.reject(['password', 'publickey']);
+    });
+
+    client.on('ready', () => {
+      client.on('session', (acceptSession) => {
+        const session = acceptSession();
+        let ptyInfo: PseudoTtyInfo | null = null;
+        let term: IPty | null = null;
+
+        session.on('pty', (accept, _reject, info) => {
+          ptyInfo = info;
+          events.push(`pty:${info.term}:${info.cols}x${info.rows}`);
+          accept?.();
+        });
+
+        session.on('window-change', (accept, _reject, info) => {
+          term?.resize(info.cols, info.rows);
+          accept?.();
+        });
+
+        session.on('shell', (accept) => {
+          const stream = accept();
+          events.push('shell');
+          term = pty.spawn('/bin/sh', [], {
+            name: ptyInfo?.term ?? 'xterm',
+            cols: ptyInfo?.cols ?? 80,
+            rows: ptyInfo?.rows ?? 24,
+            cwd: os.tmpdir(),
+            env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: os.tmpdir(), PS1: '$ ', TERM: ptyInfo?.term ?? 'xterm' },
+          });
+          terms.add(term);
+          const t = term;
+          t.onData((d) => stream.write(d));
+          stream.on('data', (d: Buffer) => t.write(d.toString('utf-8')));
+          t.onExit(({ exitCode }) => {
+            terms.delete(t);
+            stream.exit(exitCode);
+            stream.end();
+          });
+          stream.on('close', () => {
+            events.push('shell:closed');
+            if (terms.has(t)) {
+              terms.delete(t);
+              t.kill();
+            }
+          });
+        });
+      });
+    });
+
+    client.on('error', () => {
+      // Client resets after disconnect are expected.
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (typeof address !== 'object' || !address) throw new Error('SSH test server has no address');
+
+  return {
+    port: address.port,
+    username,
+    password,
+    clientPrivateKey: clientKey.private,
+    events,
+    close: () =>
+      new Promise<void>((resolve) => {
+        for (const t of terms) t.kill();
+        terms.clear();
+        for (const c of clients) c.end();
+        server.close(() => resolve());
+      }),
+  };
+}

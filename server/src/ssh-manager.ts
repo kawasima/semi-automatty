@@ -8,7 +8,7 @@ export class SSHManager implements ShellProvider {
 
   constructor(
     private onData: (data: Buffer) => void,
-    private onClose: () => void,
+    private onClose: (reason: string) => void,
     private onError: (err: Error) => void,
   ) {
     this.client = new SSHClient();
@@ -17,6 +17,7 @@ export class SSHManager implements ShellProvider {
   async connect(config: SSHConnectionConfig, cols = 80, rows = 24): Promise<void> {
     return new Promise((resolve, reject) => {
       let settled = false;
+      let exitReason = 'SSH channel closed';
 
       this.client.on('ready', () => {
         this.client.shell(
@@ -28,9 +29,12 @@ export class SSHManager implements ShellProvider {
             }
             this.shell = stream;
             stream.on('data', (data: Buffer) => this.onData(data));
+            stream.on('exit', (code: number | null, signal?: string) => {
+              exitReason = signal ? `Remote shell exited by signal ${signal}` : `Remote shell exited with code ${code}`;
+            });
             stream.on('close', () => {
               this.shell = null;
-              this.onClose();
+              this.onClose(exitReason);
             });
             stream.stderr.on('data', (data: Buffer) => this.onData(data));
             settled = true;

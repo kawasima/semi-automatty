@@ -81,8 +81,9 @@ export function setupWebSocket(httpServer: Server): void {
               session?.orchestrator.onShellData(text);
             };
 
-            const onClose = () => {
-              console.log('[shell] Connection closed');
+            const onClose = (reason: string) => {
+              console.log(`[shell] Connection closed: ${reason}`);
+              logger.log('warn', reason);
               sendControl({ type: 'disconnected' });
               session = null;
             };

@@ -1,0 +1,139 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import http from 'http';
+import { WebSocket } from 'ws';
+import type { ClientMessage, ServerMessage } from '../../../../shared/protocol.js';
+import { createApp } from '../../server.js';
+import { setupWebSocket } from '../../ws-handler.js';
+import { initDB, closeDB } from '../../db.js';
+
+/** The application server on an ephemeral port with a throwaway data dir. */
+export interface AppHarness {
+  baseUrl: string;
+  wsUrl: string;
+  close(): Promise<void>;
+}
+
+export async function startApp(): Promise<AppHarness> {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-it-'));
+  initDB(dataDir);
+  const server = http.createServer(createApp({ clientDistDir: dataDir }));
+  setupWebSocket(server);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    wsUrl: `ws://127.0.0.1:${port}`,
+    close: async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      closeDB();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+/**
+ * A control-channel client that records every server message, so a test can
+ * wait for the next message of a given type and also inspect the full history.
+ */
+export class ControlClient {
+  readonly messages: ServerMessage[] = [];
+  private cursor = 0;
+  private waiters: Array<() => void> = [];
+
+  private constructor(private ws: WebSocket) {
+    ws.on('message', (raw) => {
+      this.messages.push(JSON.parse(raw.toString()) as ServerMessage);
+      for (const w of this.waiters.splice(0)) w();
+    });
+  }
+
+  static async connect(wsUrl: string): Promise<ControlClient> {
+    const ws = new WebSocket(`${wsUrl}/ws/control`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    return new ControlClient(ws);
+  }
+
+  send(msg: ClientMessage): void {
+    this.ws.send(JSON.stringify(msg));
+  }
+
+  /**
+   * Resolves with the next message of `type` (matching `where`) after the
+   * previous match.
+   * Fails fast on a server `error` message unless that is what is awaited.
+   */
+  async next<T extends ServerMessage['type']>(
+    type: T,
+    where: (msg: Extract<ServerMessage, { type: T }>) => boolean = () => true,
+    timeoutMs = 10_000,
+  ): Promise<Extract<ServerMessage, { type: T }>> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      while (this.cursor < this.messages.length) {
+        const msg = this.messages[this.cursor++];
+        if (msg.type === type && where(msg as Extract<ServerMessage, { type: T }>)) {
+          return msg as Extract<ServerMessage, { type: T }>;
+        }
+        if (msg.type === 'error') throw new Error(`server error while waiting for ${type}: ${msg.message}`);
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        const seen = this.messages.map((m) => m.type).join(', ');
+        throw new Error(`timed out waiting for ${type}; received: ${seen}`);
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, remaining);
+        this.waiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }
+
+  /** All terminal output the server logged so far, joined. */
+  loggedOutput(): string {
+    return this.messages
+      .filter((m): m is Extract<ServerMessage, { type: 'log' }> => m.type === 'log' && m.entry.level === 'output')
+      .map((m) => m.entry.message)
+      .join('');
+  }
+
+  close(): void {
+    this.ws.close();
+  }
+}
+
+/** The terminal channel: raw shell output in, keystrokes out. */
+export class TerminalClient {
+  output = '';
+
+  private constructor(private ws: WebSocket) {
+    ws.on('message', (data: Buffer) => {
+      this.output += data.toString('utf-8');
+    });
+  }
+
+  static async connect(wsUrl: string): Promise<TerminalClient> {
+    const ws = new WebSocket(`${wsUrl}/ws/terminal`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    return new TerminalClient(ws);
+  }
+
+  type(data: string): void {
+    this.ws.send(data);
+  }
+
+  close(): void {
+    this.ws.close();
+  }
+}

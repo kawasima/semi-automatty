@@ -1,3 +1,4 @@
+import fs from 'fs';
 import { spawn, type IPty } from 'node-pty';
 import type { ShellProvider } from './shell-provider.js';
 
@@ -6,13 +7,25 @@ export class LocalShell implements ShellProvider {
 
   constructor(
     private onData: (data: Buffer) => void,
-    private onClose: () => void,
+    private onClose: (reason: string) => void,
     private onError: (err: Error) => void,
   ) {}
 
   start(shell?: string, cwd?: string, cols = 80, rows = 24): void {
     const shellPath = shell || process.env.SHELL || '/bin/bash';
     const workDir = cwd || process.env.HOME || '/';
+
+    // Validate before spawning: depending on the node-pty version a missing
+    // executable either throws or yields a process that exits at once, and
+    // the latter would look like a session that silently disconnects.
+    try {
+      fs.accessSync(shellPath, fs.constants.X_OK);
+    } catch {
+      throw new Error(`Shell is not an executable file: ${shellPath}`);
+    }
+    if (!fs.statSync(workDir, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`Working directory does not exist: ${workDir}`);
+    }
 
     console.log(`[local-shell] Spawning ${shellPath} in ${workDir}`);
 
@@ -27,9 +40,9 @@ export class LocalShell implements ShellProvider {
       this.onData(Buffer.from(data, 'utf-8'));
     });
 
-    this.pty.onExit(() => {
+    this.pty.onExit(({ exitCode, signal }) => {
       this.pty = null;
-      this.onClose();
+      this.onClose(signal ? `Shell exited by signal ${signal}` : `Shell exited with code ${exitCode}`);
     });
   }
 
