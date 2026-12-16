@@ -19,6 +19,12 @@ export class SSHManager implements ShellProvider {
       let settled = false;
       let exitReason = 'SSH channel closed';
 
+      // An interactive session sends small packets (typed commands, single
+      // keystrokes). With Nagle's algorithm each one may wait for the ACK of
+      // the previous packet, which the peer delays (up to ~200 ms on Linux).
+      // OpenSSH disables it for interactive sessions too.
+      this.client.on('connect', () => this.client.setNoDelay(true));
+
       this.client.on('ready', () => {
         this.client.shell(
           { term: 'xterm-256color', cols, rows },

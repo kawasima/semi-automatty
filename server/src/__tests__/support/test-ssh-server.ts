@@ -73,6 +73,9 @@ export async function startTestSshServer(
 
   const server = new Server({ hostKeys: [hostKey.private] }, (client) => {
     clients.add(client);
+    // Like sshd for interactive sessions; see SSHManager. ssh2 implements
+    // setNoDelay on server connections, but @types/ssh2 does not declare it.
+    (client as unknown as { setNoDelay(noDelay: boolean): void }).setNoDelay(true);
     client.on('close', () => clients.delete(client));
     client.on('authentication', (ctx: AuthContext) => {
       if (!safeEqual(ctx.username, username)) {
