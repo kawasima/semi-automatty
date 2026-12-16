@@ -29,8 +29,19 @@ export function setupWebSocket(httpServer: Server): void {
     }
   });
 
-  // Single-session state
+  // Single-session state. A session belongs to the control socket that
+  // created it: only that socket can drive it, and it ends when that socket
+  // closes, when its shell exits, or when a new session replaces it.
   let session: Session | null = null;
+
+  /** Ends `s` if it is still the current session. Returns whether it was. */
+  const endSession = (s: Session): boolean => {
+    if (session !== s) return false;
+    session = null;
+    s.orchestrator.dispose();
+    s.shell.disconnect();
+    return true;
+  };
 
   controlWss.on('connection', (ws: WebSocket) => {
     console.log('[control] Client connected');
@@ -41,6 +52,9 @@ export function setupWebSocket(httpServer: Server): void {
       }
     };
 
+    /** The current session, if this socket owns it. */
+    const ownSession = (): Session | null => (session?.controlWs === ws ? session : null);
+
     ws.on('message', async (raw) => {
       let msg: ClientMessage;
       try {
@@ -50,17 +64,32 @@ export function setupWebSocket(httpServer: Server): void {
         return;
       }
 
+      if (msg.type !== 'connect' && msg.type !== 'disconnect' && session && !ownSession()) {
+        sendControl({ type: 'error', message: 'Session is owned by another client' });
+        return;
+      }
+
       switch (msg.type) {
         case 'connect': {
+          // Only one shell at a time: replace whatever is running.
+          if (session) {
+            console.log('[shell] Replacing the current session');
+            endSession(session);
+          }
+
+          // Set once the session exists; callbacks of a shell that has since
+          // been replaced must not touch the session that replaced it.
+          let owned: Session | null = null;
           try {
             const logger = new Logger((entry) => {
               sendControl({ type: 'log', entry });
             });
 
             const onData = (data: Buffer) => {
+              if (owned && session !== owned) return;
               // Forward shell output to terminal WebSocket
-              if (session?.terminalWs?.readyState === WebSocket.OPEN) {
-                session.terminalWs.send(data);
+              if (owned?.terminalWs?.readyState === WebSocket.OPEN) {
+                owned.terminalWs.send(data);
               }
               const text = data.toString('utf-8');
               // Log terminal output (strip ANSI/VT escape sequences)
@@ -78,18 +107,19 @@ export function setupWebSocket(httpServer: Server): void {
                 logger.log('output', clean);
               }
               // Also feed to orchestrator for prompt detection
-              session?.orchestrator.onShellData(text);
+              owned?.orchestrator.onShellData(text);
             };
 
             const onClose = (reason: string) => {
               console.log(`[shell] Connection closed: ${reason}`);
+              if (!owned || !endSession(owned)) return;
               logger.log('warn', reason);
               sendControl({ type: 'disconnected' });
-              session = null;
             };
 
             const onError = (err: Error) => {
               console.error('[shell] Error:', err);
+              if (owned && session !== owned) return;
               sendControl({ type: 'error', message: err.message });
             };
 
@@ -109,6 +139,12 @@ export function setupWebSocket(httpServer: Server): void {
               logger.log('info', `Connected to ${msg.config.host}:${msg.config.port} as ${msg.config.username}`);
             }
 
+            if (ws.readyState !== WebSocket.OPEN) {
+              // The client went away while the connection was being set up.
+              shell.disconnect();
+              break;
+            }
+
             const orchestrator = new CommandOrchestrator(
               shell,
               sendControl,
@@ -116,7 +152,7 @@ export function setupWebSocket(httpServer: Server): void {
               { promptPattern: msg.config.promptPattern },
             );
 
-            session = {
+            owned = {
               id: crypto.randomUUID(),
               shell,
               orchestrator,
@@ -124,6 +160,8 @@ export function setupWebSocket(httpServer: Server): void {
               terminalWs: null,
               controlWs: ws,
             };
+            if (session) endSession(session); // a concurrent connect finished first
+            session = owned;
 
             sendControl({ type: 'connected' });
           } catch (err: any) {
@@ -134,9 +172,9 @@ export function setupWebSocket(httpServer: Server): void {
         }
 
         case 'disconnect': {
-          if (session) {
-            session.shell.disconnect();
-            session = null;
+          const own = ownSession();
+          if (own) {
+            endSession(own);
             sendControl({ type: 'disconnected' });
           }
           break;
@@ -197,24 +235,33 @@ export function setupWebSocket(httpServer: Server): void {
 
     ws.on('close', () => {
       console.log('[control] Client disconnected');
+      // Nobody can confirm or abort any more; do not leave the shell running
+      // with a command typed into it.
+      const own = ownSession();
+      if (own) endSession(own);
     });
   });
 
-  terminalWss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
+  terminalWss.on('connection', (ws: WebSocket) => {
     console.log('[terminal] Client connected');
 
-    if (session) {
-      session.terminalWs = ws;
+    // A terminal socket serves the session that exists when it connects and
+    // nothing after it: keystrokes must never reach a later session.
+    const bound = session;
+    if (!bound) {
+      ws.close(1008, 'No active session');
+      return;
     }
+    bound.terminalWs = ws;
 
     ws.on('message', (data) => {
-      if (!session) return;
+      if (session !== bound) return;
 
       // Check if it's a JSON resize message
       try {
         const msg = JSON.parse(data.toString());
         if (msg.type === 'resize' && msg.cols && msg.rows) {
-          session.shell.resize(msg.cols, msg.rows);
+          bound.shell.resize(msg.cols, msg.rows);
           return;
         }
       } catch {
@@ -222,16 +269,16 @@ export function setupWebSocket(httpServer: Server): void {
       }
 
       // Let orchestrator observe terminal input for Enter detection
-      session.orchestrator.onTerminalInput(data.toString());
+      bound.orchestrator.onTerminalInput(data.toString());
 
       // Forward raw input to shell
-      session.shell.write(data as Buffer);
+      bound.shell.write(data as Buffer);
     });
 
     ws.on('close', () => {
       console.log('[terminal] Client disconnected');
-      if (session) {
-        session.terminalWs = null;
+      if (bound.terminalWs === ws) {
+        bound.terminalWs = null;
       }
     });
   });

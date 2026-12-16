@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import os from 'os';
+import fs from 'fs';
+import path from 'path';
+import { execFileSync } from 'child_process';
 import type { ConnectionConfig } from '../../../shared/types.js';
 import { startApp, ControlClient, TerminalClient, type AppHarness } from './support/app-harness.js';
 import { startTestSshServer, type TestSshServer } from './support/test-ssh-server.js';
@@ -149,6 +152,38 @@ describe('SSH session', () => {
     await runConfirmThenSkip(() => terminal!.type('\r'));
   });
 
+  it('authenticates with a passphrase-protected key made by ssh-keygen', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-key-'));
+    try {
+      const keyPath = path.join(dir, 'id_ed25519');
+      execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', 'key-passphrase', '-C', 'test', '-f', keyPath]);
+      const keyed = await startTestSshServer({ authorizedKey: fs.readFileSync(`${keyPath}.pub`, 'utf-8') });
+      try {
+        const config: ConnectionConfig = {
+          type: 'ssh',
+          host: '127.0.0.1',
+          port: keyed.port,
+          username: keyed.username,
+          authMethod: 'privateKey',
+          privateKey: fs.readFileSync(keyPath, 'utf-8'),
+          passphrase: 'key-passphrase',
+        };
+        await openSession(config);
+        expect(keyed.events).toContain('auth:publickey:ok');
+        control.send({ type: 'disconnect' });
+        await control.next('disconnected');
+
+        control.send({ type: 'connect', config: { ...config, passphrase: 'wrong' } });
+        const err = await control.next('error');
+        expect(err.message).toMatch(/Connection failed/);
+      } finally {
+        await keyed.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('rejects a wrong password without opening a shell', async () => {
     control.send({ type: 'connect', config: { ...base(), authMethod: 'password', password: 'wrong' } });
     const msg = await control.next('error');
@@ -176,5 +211,86 @@ describe('SSH session', () => {
     expect(control.messages).toContainEqual(
       expect.objectContaining({ type: 'log', entry: expect.objectContaining({ message: 'Remote shell exited with code 4' }) }),
     );
+  });
+});
+
+describe('session lifecycle and ownership', () => {
+  let sshd: TestSshServer;
+
+  beforeEach(async () => {
+    sshd = await startTestSshServer();
+  });
+
+  afterEach(async () => {
+    await sshd.close();
+  });
+
+  const sshConfig = (): ConnectionConfig => ({
+    type: 'ssh',
+    host: '127.0.0.1',
+    port: sshd.port,
+    username: sshd.username,
+    authMethod: 'password',
+    password: sshd.password,
+  });
+
+  const shellsClosed = () => sshd.events.filter((e) => e === 'shell:closed').length;
+
+  it('closes the previous shell when a new session replaces it', async () => {
+    await openSession(sshConfig());
+    const oldTerminal = terminal!;
+
+    control.send({ type: 'connect', config: sshConfig() });
+    await control.next('connected');
+    await expect.poll(shellsClosed).toBe(1);
+
+    // Keystrokes on the old session's terminal must not reach the new one.
+    oldTerminal.type('echo leaked-$((1+1))\r');
+    terminal = await TerminalClient.connect(app.wsUrl);
+    control.send({ type: 'upload-commands', commands: 'echo fresh-$((2+2))' });
+    control.send({ type: 'start' });
+    await control.next('prompt-confirm');
+    control.send({ type: 'confirm' });
+    await control.next('command-complete');
+    expect(control.loggedOutput()).toContain('fresh-4');
+    expect(control.loggedOutput()).not.toContain('leaked-2');
+    oldTerminal.close();
+  });
+
+  it('ends the session when its control connection closes', async () => {
+    await openSession(sshConfig());
+    control.close();
+    await expect.poll(shellsClosed).toBe(1);
+  });
+
+  it('rejects commands from a client that does not own the session', async () => {
+    await openSession(sshConfig());
+    control.send({ type: 'upload-commands', commands: 'echo owned-$((3+3))' });
+    control.send({ type: 'start' });
+    await control.next('prompt-confirm');
+
+    const intruder = await ControlClient.connect(app.wsUrl);
+    try {
+      intruder.send({ type: 'confirm' });
+      const err = await intruder.next('error');
+      expect(err.message).toBe('Session is owned by another client');
+      await new Promise((r) => setTimeout(r, 300));
+      expect(control.messages.map((m) => m.type)).not.toContain('command-complete');
+    } finally {
+      intruder.close();
+    }
+
+    control.send({ type: 'confirm' });
+    await control.next('command-complete');
+    expect(control.loggedOutput()).toContain('owned-6');
+  });
+
+  it('does not report the shell exit of a session it ended itself', async () => {
+    await openSession(sshConfig());
+    control.send({ type: 'disconnect' });
+    await control.next('disconnected');
+    await expect.poll(shellsClosed).toBe(1);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(control.messages.filter((m) => m.type === 'disconnected')).toHaveLength(1);
   });
 });

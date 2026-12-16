@@ -17,11 +17,27 @@ export interface TestSshServer {
   port: number;
   username: string;
   password: string;
-  /** OpenSSH-format private key accepted for publickey authentication. */
+  /**
+   * OpenSSH-format private key accepted for publickey authentication
+   * (unless `authorizedKey` was given).
+   */
   clientPrivateKey: string;
   /** Protocol-level events, in order: auth results, pty, shell, close. */
   events: string[];
   close(): Promise<void>;
+}
+
+/**
+ * ssh2's own ed25519 generator occasionally (about 1 in 500) emits a private
+ * key that neither ssh2 nor OpenSSH can parse. Keys made by ssh-keygen are
+ * not affected, so this only concerns test fixtures: validate and retry.
+ */
+function generateEd25519(): { private: string; public: string } {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const pair = utils.generateKeyPairSync('ed25519');
+    if (!(utils.parseKey(pair.private) instanceof Error)) return pair;
+  }
+  throw new Error('could not generate a valid ed25519 key pair');
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -31,13 +47,13 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 export async function startTestSshServer(
-  options: { username?: string; password?: string } = {},
+  options: { username?: string; password?: string; authorizedKey?: string } = {},
 ): Promise<TestSshServer> {
   const username = options.username ?? 'tester';
   const password = options.password ?? 'correct-horse';
-  const hostKey = utils.generateKeyPairSync('ed25519');
-  const clientKey = utils.generateKeyPairSync('ed25519');
-  const allowedKey = utils.parseKey(clientKey.public);
+  const hostKey = generateEd25519();
+  const clientKey = generateEd25519();
+  const allowedKey = utils.parseKey(options.authorizedKey ?? clientKey.public);
   if (allowedKey instanceof Error) throw allowedKey;
   const allowedPub = allowedKey.getPublicSSH();
 

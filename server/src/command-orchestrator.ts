@@ -146,6 +146,14 @@ export class CommandOrchestrator {
     this.quiesceTimer = setTimeout(() => this.checkForPrompt(), 100);
   }
 
+  /** Stops all pending timers; called when the session ends. */
+  dispose(): void {
+    this.clearTimers();
+    this.waitingForEnter = false;
+    this.waitingForCompletion = false;
+    this.waitingForInitialPrompt = false;
+  }
+
   get currentPhase(): SessionPhase {
     return this.phase;
   }
