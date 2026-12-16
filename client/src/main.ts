@@ -1064,6 +1064,10 @@ function setupEventListeners(): void {
         };
         handEnabled = true;
         btnHandToggle.style.opacity = '1';
+        // A confirmation may already be waiting; watch for it right away.
+        if (isWaitingForConfirm && !isPasswordPrompt) {
+          handDetector.start();
+        }
       } catch (err) {
         console.error('Hand gesture init failed:', err);
       }

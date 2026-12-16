@@ -1,42 +1,47 @@
-import { HandLandmarker, type WasmFileset } from '@mediapipe/tasks-vision';
+import { GestureRecognizer, type WasmFileset } from '@mediapipe/tasks-vision';
 import wasmLoaderPath from '@mediapipe/tasks-vision/vision_wasm_internal.js?url';
 import wasmBinaryPath from '@mediapipe/tasks-vision/vision_wasm_internal.wasm?url';
+import modelAssetPath from './assets/mediapipe/gesture_recognizer.task?url';
+import { ApprovalGate } from './approval-gate.js';
 
-const DEBOUNCE_FRAMES = 5;
-const COOLDOWN_MS = 2000;
+/** Gesture category (MediaPipe canned gestures) that approves a command. */
+const APPROVE_GESTURE = 'Thumb_Up';
+/** Minimum classifier score for the approve gesture to count as present. */
+const MIN_SCORE = 0.6;
 
+/**
+ * Watches the camera and calls `onThumbsUp` when the user deliberately shows
+ * a thumbs-up for the command currently awaiting confirmation.
+ *
+ * Classification uses MediaPipe's trained gesture recognizer, which tells a
+ * thumbs-up apart from a fist, pointing or victory sign regardless of how the
+ * hand is turned. When a recognition becomes an approval is decided by
+ * ApprovalGate.
+ */
 export class HandGestureDetector {
-  private handLandmarker: HandLandmarker | null = null;
+  private recognizer: GestureRecognizer | null = null;
   private video: HTMLVideoElement | null = null;
   private stream: MediaStream | null = null;
   private running = false;
   private rafId = 0;
   private lastVideoTime = -1;
-  private consecutiveThumbsUp = 0;
-  private cooldownUntil = 0;
+  private readonly gate = new ApprovalGate();
 
   onThumbsUp?: () => void;
 
   async init(): Promise<void> {
-    if (this.handLandmarker) return;
+    if (this.recognizer) return;
 
-    // Serve the Wasm bundled with the installed package so that the JS API
-    // and the Wasm runtime are always the same version.
+    // The Wasm runtime and the model are served from this application:
+    // the runtime always matches the installed JS API, and no network access
+    // beyond the server is needed.
     const vision: WasmFileset = { wasmLoaderPath, wasmBinaryPath };
-
-    this.handLandmarker = await HandLandmarker.createFromOptions(vision, {
-      baseOptions: {
-        modelAssetPath:
-          'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-        delegate: 'GPU',
-      },
-      runningMode: 'VIDEO',
-      numHands: 1,
-    });
+    this.recognizer = await this.createRecognizer(vision);
 
     this.video = document.createElement('video');
     this.video.setAttribute('autoplay', '');
     this.video.setAttribute('playsinline', '');
+    this.video.muted = true;
     this.video.style.display = 'none';
     document.body.appendChild(this.video);
 
@@ -47,10 +52,31 @@ export class HandGestureDetector {
     await this.video.play();
   }
 
+  private async createRecognizer(vision: WasmFileset): Promise<GestureRecognizer> {
+    const create = (delegate: 'GPU' | 'CPU') =>
+      GestureRecognizer.createFromOptions(vision, {
+        baseOptions: { modelAssetPath, delegate },
+        runningMode: 'VIDEO',
+        numHands: 1,
+      });
+    try {
+      return await create('GPU');
+    } catch (err) {
+      console.warn('Gesture recognizer: GPU delegate unavailable, falling back to CPU', err);
+      return create('CPU');
+    }
+  }
+
+  /**
+   * Begins a new confirmation. Must be called for every command shown, even
+   * when detection is already running (e.g. after a skip the next command
+   * follows without a stop): progress towards approving the previous command
+   * must never carry over.
+   */
   start(): void {
-    if (this.running || !this.handLandmarker || !this.video) return;
+    this.gate.reset();
+    if (this.running || !this.recognizer || !this.video) return;
     this.running = true;
-    this.consecutiveThumbsUp = 0;
     this.detectLoop();
   }
 
@@ -60,7 +86,6 @@ export class HandGestureDetector {
       cancelAnimationFrame(this.rafId);
       this.rafId = 0;
     }
-    this.consecutiveThumbsUp = 0;
   }
 
   dispose(): void {
@@ -73,9 +98,9 @@ export class HandGestureDetector {
       this.video.remove();
       this.video = null;
     }
-    if (this.handLandmarker) {
-      this.handLandmarker.close();
-      this.handLandmarker = null;
+    if (this.recognizer) {
+      this.recognizer.close();
+      this.recognizer = null;
     }
     this.lastVideoTime = -1;
   }
@@ -84,42 +109,19 @@ export class HandGestureDetector {
     if (!this.running) return;
 
     const video = this.video!;
-    const landmarker = this.handLandmarker!;
+    const recognizer = this.recognizer!;
 
     if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.currentTime !== this.lastVideoTime) {
       this.lastVideoTime = video.currentTime;
-      const result = landmarker.detectForVideo(video, performance.now());
-
-      if (result.landmarks.length > 0) {
-        const landmarks = result.landmarks[0];
-        if (this.isThumbsUp(landmarks)) {
-          this.consecutiveThumbsUp++;
-          if (this.consecutiveThumbsUp >= DEBOUNCE_FRAMES && performance.now() > this.cooldownUntil) {
-            this.consecutiveThumbsUp = 0;
-            this.cooldownUntil = performance.now() + COOLDOWN_MS;
-            this.onThumbsUp?.();
-          }
-        } else {
-          this.consecutiveThumbsUp = 0;
-        }
-      } else {
-        this.consecutiveThumbsUp = 0;
+      const now = performance.now();
+      const result = recognizer.recognizeForVideo(video, now);
+      const top = result.gestures[0]?.[0];
+      const present = top?.categoryName === APPROVE_GESTURE && top.score >= MIN_SCORE;
+      if (this.gate.observe(present, now)) {
+        this.onThumbsUp?.();
       }
     }
 
     this.rafId = requestAnimationFrame(() => this.detectLoop());
-  }
-
-  private isThumbsUp(landmarks: { x: number; y: number; z: number }[]): boolean {
-    // Thumb extended upward: TIP(4) is above MCP(2) in y
-    const thumbUp = landmarks[4].y < landmarks[2].y;
-
-    // Other fingers curled: TIP below PIP
-    const indexCurled = landmarks[8].y > landmarks[6].y;
-    const middleCurled = landmarks[12].y > landmarks[10].y;
-    const ringCurled = landmarks[16].y > landmarks[14].y;
-    const pinkyCurled = landmarks[20].y > landmarks[18].y;
-
-    return thumbUp && indexCurled && middleCurled && ringCurled && pinkyCurled;
   }
 }
