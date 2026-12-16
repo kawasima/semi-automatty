@@ -1,26 +1,20 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
-// db.ts initializes on import via initDB(), so we set up a temp data dir first
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const TEST_DATA_DIR = path.join(__dirname, '../../data-test');
-
-// Override data dir by setting env before import
-// Instead, we directly call initDB after ensuring the directory
-beforeAll(() => {
-  fs.mkdirSync(TEST_DATA_DIR, { recursive: true });
-});
+// Each run gets its own throwaway data directory; the database location is
+// passed to initDB explicitly so tests can never touch the real data/ DB.
+const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-db-test-'));
 
 afterAll(() => {
+  closeDB();
   fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
 });
 
-// Since db.ts uses a hardcoded path, we test through the module directly.
-// We import lazily after setup.
 import {
   initDB,
+  closeDB,
   getAllLists,
   getList,
   createList,
@@ -32,11 +26,19 @@ import {
   createConnection,
   updateConnection,
   deleteConnection,
+  setHostKey,
+  publicConnection,
 } from '../db.js';
+import type { ConnectionInput } from '../../../shared/types.js';
+
+const ssh = (overrides: Partial<ConnectionInput> = {}): ConnectionInput => ({
+  name: 'prod-server', connectionType: 'ssh', host: 'example.com', port: 22, username: 'deploy', authMethod: 'password',
+  ...overrides,
+});
 
 describe('db - command lists', () => {
   beforeAll(() => {
-    initDB();
+    initDB(TEST_DATA_DIR);
   });
 
   it('starts with no lists or has existing lists', () => {
@@ -114,77 +116,79 @@ describe('db - command lists', () => {
 
 describe('db - connections', () => {
   it('creates a connection', () => {
-    const conn = createConnection(
-      'prod-server', 'ssh', 'example.com', 22, 'deploy', 'password',
-    );
+    const conn = createConnection(ssh());
     expect(conn.id).toBeGreaterThan(0);
-    expect(conn.name).toBe('prod-server');
-    expect(conn.connectionType).toBe('ssh');
-    expect(conn.host).toBe('example.com');
-    expect(conn.port).toBe(22);
-    expect(conn.username).toBe('deploy');
-    expect(conn.authMethod).toBe('password');
+    expect(conn).toMatchObject({
+      name: 'prod-server', connectionType: 'ssh', host: 'example.com', port: 22, username: 'deploy',
+      authMethod: 'password', hasPrivateKey: false,
+    });
   });
 
-  it('creates a connection with private key', () => {
-    const conn = createConnection(
-      'key-server', 'ssh', 'example.com', 22, 'admin', 'privateKey',
-      '-----BEGIN RSA PRIVATE KEY-----\nfake\n-----END RSA PRIVATE KEY-----',
-    );
-    expect(conn.authMethod).toBe('privateKey');
-    expect(conn.privateKey).toContain('BEGIN RSA');
+  it('keeps a private key on the server only', () => {
+    const conn = createConnection(ssh({ authMethod: 'privateKey', privateKey: 'key-data' }));
+    expect(conn.privateKey).toBe('key-data');
+    expect(publicConnection(conn)).not.toHaveProperty('privateKey');
+    expect(publicConnection(conn).hasPrivateKey).toBe(true);
   });
 
   it('creates a local shell connection', () => {
-    const conn = createConnection(
-      'local', 'local', '', 0, '', 'password',
-      undefined, undefined, '/bin/bash', '/home/user',
-    );
-    expect(conn.connectionType).toBe('local');
-    expect(conn.shellPath).toBe('/bin/bash');
-    expect(conn.workingDir).toBe('/home/user');
-  });
-
-  it('retrieves a connection by id', () => {
-    const created = createConnection('fetch-test', 'ssh', 'host', 22, 'user', 'password');
-    const fetched = getConnection(created.id);
-    expect(fetched).toBeDefined();
-    expect(fetched!.name).toBe('fetch-test');
+    const conn = createConnection({
+      name: 'local', connectionType: 'local', host: '', port: 0, username: '', authMethod: 'password',
+      shellPath: '/bin/bash', workingDir: '/home/user',
+    });
+    expect(conn).toMatchObject({ connectionType: 'local', shellPath: '/bin/bash', workingDir: '/home/user' });
   });
 
   it('returns undefined for non-existent connection', () => {
     expect(getConnection(999999)).toBeUndefined();
   });
 
-  it('lists all connections', () => {
-    const before = getAllConnections().length;
-    createConnection('conn-a', 'ssh', 'a.com', 22, 'user', 'password');
-    const after = getAllConnections();
-    expect(after.length).toBeGreaterThan(before);
+  it('lists connections without secrets', () => {
+    createConnection(ssh({ name: 'listed', authMethod: 'privateKey', privateKey: 'key-data' }));
+    const listed = getAllConnections().find((c) => c.name === 'listed');
+    expect(listed).toEqual({
+      id: expect.any(Number), name: 'listed', connectionType: 'ssh', host: 'example.com', username: 'deploy',
+      authMethod: 'privateKey', terminalSkin: undefined,
+    });
   });
 
   it('updates a connection', () => {
-    const created = createConnection('old-name', 'ssh', 'old.com', 22, 'old', 'password');
-    const updated = updateConnection(
-      created.id, 'new-name', 'ssh', 'new.com', 2222, 'newuser', 'privateKey',
-      'key-data', '[$#]\\s*$',
-    );
-    expect(updated).toBeDefined();
-    expect(updated!.name).toBe('new-name');
-    expect(updated!.host).toBe('new.com');
-    expect(updated!.port).toBe(2222);
-    expect(updated!.username).toBe('newuser');
-    expect(updated!.authMethod).toBe('privateKey');
-    expect(updated!.promptPattern).toBe('[$#]\\s*$');
+    const created = createConnection(ssh());
+    const updated = updateConnection(created.id, ssh({ name: 'new-name', host: 'new.com', port: 2222, promptPattern: '[$#]\\s*$' }));
+    expect(updated).toMatchObject({ name: 'new-name', host: 'new.com', port: 2222, promptPattern: '[$#]\\s*$' });
+  });
+
+  it('keeps the stored private key when an update leaves it out, and drops it for password authentication', () => {
+    const created = createConnection(ssh({ authMethod: 'privateKey', privateKey: 'key-data' }));
+    expect(updateConnection(created.id, ssh({ name: 'renamed', authMethod: 'privateKey' }))!.privateKey).toBe('key-data');
+    expect(updateConnection(created.id, ssh({ authMethod: 'privateKey', privateKey: 'new-key' }))!.privateKey).toBe('new-key');
+    expect(updateConnection(created.id, ssh({ authMethod: 'password' }))!.hasPrivateKey).toBe(false);
+  });
+
+  it('keeps the trusted host key only while host and port stay the same', () => {
+    const created = createConnection(ssh());
+    setHostKey(created, 'SHA256:abc');
+    expect(updateConnection(created.id, ssh({ name: 'renamed' }))!.hostKey).toBe('SHA256:abc');
+    expect(updateConnection(created.id, ssh({ port: 2222 }))!.hostKey).toBeUndefined();
+    setHostKey(created, 'SHA256:abc');
+    expect(updateConnection(created.id, ssh({ port: 2222, host: 'other.example' }))!.hostKey).toBeUndefined();
+  });
+
+  it('trusts a host key only for the address it was seen at', () => {
+    const created = createConnection(ssh());
+    expect(setHostKey({ ...created, port: created.port + 1 }, 'SHA256:abc')).toBe(false);
+    expect(getConnection(created.id)!.hostKey).toBeUndefined();
+    expect(setHostKey(created, 'SHA256:abc')).toBe(true);
+    deleteConnection(created.id);
+    expect(setHostKey(created, 'SHA256:abc')).toBe(false);
   });
 
   it('returns undefined when updating non-existent connection', () => {
-    const result = updateConnection(999999, 'x', 'ssh', 'x', 22, 'x', 'password');
-    expect(result).toBeUndefined();
+    expect(updateConnection(999999, ssh())).toBeUndefined();
   });
 
   it('deletes a connection', () => {
-    const created = createConnection('to-delete', 'ssh', 'x', 22, 'x', 'password');
+    const created = createConnection(ssh());
     expect(deleteConnection(created.id)).toBe(true);
     expect(getConnection(created.id)).toBeUndefined();
   });

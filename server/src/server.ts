@@ -1,17 +1,34 @@
-import express from 'express';
-import { fileURLToPath } from 'url';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'path';
-import { getAllLists, getList, createList, updateList, deleteList, duplicateList, getAllConnections, getConnection, createConnection, updateConnection, deleteConnection } from './db.js';
+import {
+  getAllLists, getList, createList, updateList, deleteList, duplicateList,
+  getAllConnections, getConnection, createConnection, updateConnection, deleteConnection, publicConnection,
+} from './db.js';
+import { InvalidInput, id, listInput, copyInput, connectionInput, isOwnOrigin } from './input.js';
+import type { ConnectionInput } from '../../shared/types.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+class NotFound extends Error {}
 
-export function createApp(): express.Express {
+function found<T>(value: T | undefined): T {
+  if (value === undefined) throw new NotFound('not found');
+  return value;
+}
+
+export function createApp(options: { clientDistDir: string }): express.Express {
   const app = express();
+  app.disable('x-powered-by');
+
+  // Requests from another site's page, or under another host name (DNS
+  // rebinding), get nothing: not the API, not the page.
+  app.use((req, res, next) => {
+    if (isOwnOrigin(req)) return next();
+    res.status(403).json({ error: 'forbidden origin' });
+  });
 
   app.use(express.json());
 
   // Serve static files from client dist in production
-  const clientDist = path.join(__dirname, '../../client/dist');
+  const clientDist = options.clientDistDir;
   app.use(express.static(clientDist));
 
   app.get('/api/health', (_req, res) => {
@@ -24,115 +41,81 @@ export function createApp(): express.Express {
   });
 
   app.post('/api/command-lists', (req, res) => {
-    const { name, content } = req.body;
-    if (!name) {
-      res.status(400).json({ error: 'name is required' });
-      return;
-    }
-    const list = createList(name, content ?? '');
-    res.status(201).json(list);
+    const { name, content } = listInput(req.body);
+    res.status(201).json(createList(name, content));
   });
 
   app.get('/api/command-lists/:id', (req, res) => {
-    const list = getList(Number(req.params.id));
-    if (!list) {
-      res.status(404).json({ error: 'not found' });
-      return;
-    }
-    res.json(list);
+    res.json(found(getList(id(req.params.id))));
   });
 
   app.put('/api/command-lists/:id', (req, res) => {
-    const { name, content } = req.body;
-    if (!name) {
-      res.status(400).json({ error: 'name is required' });
-      return;
-    }
-    const list = updateList(Number(req.params.id), name, content ?? '');
-    if (!list) {
-      res.status(404).json({ error: 'not found' });
-      return;
-    }
-    res.json(list);
+    const { name, content } = listInput(req.body);
+    res.json(found(updateList(id(req.params.id), name, content)));
   });
 
   app.delete('/api/command-lists/:id', (req, res) => {
-    const ok = deleteList(Number(req.params.id));
-    if (!ok) {
-      res.status(404).json({ error: 'not found' });
-      return;
-    }
+    if (!deleteList(id(req.params.id))) throw new NotFound('not found');
     res.status(204).end();
   });
 
   app.post('/api/command-lists/:id/copy', (req, res) => {
-    const { name } = req.body;
-    const list = duplicateList(Number(req.params.id), name ?? '');
-    if (!list) {
-      res.status(404).json({ error: 'source not found' });
-      return;
-    }
-    res.status(201).json(list);
+    const { name } = copyInput(req.body);
+    res.status(201).json(found(duplicateList(id(req.params.id), name)));
   });
 
-  // Connections CRUD
+  // Connections CRUD. The private key is accepted but never returned.
+  const requireKey = (input: ConnectionInput, stored: boolean) => {
+    if (input.authMethod === 'privateKey' && !input.privateKey && !stored) {
+      throw new InvalidInput('privateKey is required for key authentication');
+    }
+  };
+
   app.get('/api/connections', (_req, res) => {
     res.json(getAllConnections());
   });
 
   app.post('/api/connections', (req, res) => {
-    const { name, connectionType, host, port, username, authMethod, privateKey, promptPattern, shellPath, workingDir, terminalSkin } = req.body;
-    if (!name) {
-      res.status(400).json({ error: 'name is required' });
-      return;
-    }
-    if (connectionType !== 'local' && (!host || !username)) {
-      res.status(400).json({ error: 'host and username are required for SSH connections' });
-      return;
-    }
-    const conn = createConnection(name, connectionType ?? 'ssh', host ?? '', port ?? 22, username ?? '', authMethod ?? 'password', privateKey, promptPattern, shellPath, workingDir, terminalSkin);
-    res.status(201).json(conn);
+    const input = connectionInput(req.body);
+    requireKey(input, false);
+    res.status(201).json(publicConnection(createConnection(input)));
   });
 
   app.get('/api/connections/:id', (req, res) => {
-    const conn = getConnection(Number(req.params.id));
-    if (!conn) {
-      res.status(404).json({ error: 'not found' });
-      return;
-    }
-    res.json(conn);
+    res.json(publicConnection(found(getConnection(id(req.params.id)))));
   });
 
   app.put('/api/connections/:id', (req, res) => {
-    const { name, connectionType, host, port, username, authMethod, privateKey, promptPattern, shellPath, workingDir, terminalSkin } = req.body;
-    if (!name) {
-      res.status(400).json({ error: 'name is required' });
-      return;
-    }
-    if (connectionType !== 'local' && (!host || !username)) {
-      res.status(400).json({ error: 'host and username are required for SSH connections' });
-      return;
-    }
-    const conn = updateConnection(Number(req.params.id), name, connectionType ?? 'ssh', host ?? '', port ?? 22, username ?? '', authMethod ?? 'password', privateKey, promptPattern, shellPath, workingDir, terminalSkin);
-    if (!conn) {
-      res.status(404).json({ error: 'not found' });
-      return;
-    }
-    res.json(conn);
+    const connId = id(req.params.id);
+    const input = connectionInput(req.body);
+    requireKey(input, found(getConnection(connId)).hasPrivateKey);
+    res.json(publicConnection(found(updateConnection(connId, input))));
   });
 
   app.delete('/api/connections/:id', (req, res) => {
-    const ok = deleteConnection(Number(req.params.id));
-    if (!ok) {
-      res.status(404).json({ error: 'not found' });
-      return;
-    }
+    if (!deleteConnection(id(req.params.id))) throw new NotFound('not found');
     res.status(204).end();
   });
 
   // SPA fallback (Express v5 syntax)
   app.get('/{*splat}', (_req, res) => {
     res.sendFile(path.join(clientDist, 'index.html'));
+  });
+
+  // Every failure answers with JSON; internals (stack traces) stay in the
+  // server's log.
+  app.use((err: Error & { status?: number; type?: string }, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof InvalidInput) {
+      res.status(400).json({ error: err.message });
+    } else if (err instanceof NotFound) {
+      res.status(404).json({ error: err.message });
+    } else if (err.type === 'entity.parse.failed' || err.type === 'entity.too.large') {
+      // From express.json().
+      res.status(err.status ?? 400).json({ error: err.message });
+    } else {
+      console.error('[http]', err);
+      res.status(500).json({ error: 'internal error' });
+    }
   });
 
   return app;

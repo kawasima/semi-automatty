@@ -315,6 +315,16 @@ html, body {
   margin-right: 4px;
 }
 
+/* What was observed about how a step ended (not whether it succeeded). */
+.cmd-item .cmd-outcome {
+  margin-left: 8px;
+  color: var(--text-dim);
+  font-size: 10px;
+  font-weight: normal;
+  text-decoration: none;
+  display: inline-block;
+}
+
 /* Terminal Section */
 #terminal-section {
   flex: 1;
@@ -356,14 +366,22 @@ html, body {
 }
 
 /* Confirm Bar */
-#confirm-bar {
+#confirm-bar,
+#unresolved-bar {
   background: var(--bg-surface);
   border-top: 1px solid var(--border);
   padding: 8px 12px;
 }
 
-#confirm-bar.hidden {
+#confirm-bar.hidden,
+#unresolved-bar.hidden {
   display: none;
+}
+
+#unresolved-message {
+  font-size: 13px;
+  color: var(--yellow);
+  margin-bottom: 8px;
 }
 
 #confirm-comments {

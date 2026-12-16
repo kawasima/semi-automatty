@@ -1,6 +1,6 @@
 import { init, Terminal, FitAddon } from 'ghostty-web';
-import type { ClientMessage, ServerMessage } from '../../shared/protocol.js';
-import type { ConnectionConfig, SessionState, LogEntry, ParsedCommand, CommandList, CommandListSummary, SavedConnection, SavedConnectionSummary } from '../../shared/types.js';
+import type { ClientMessage, ServerMessage, StepId } from '../../shared/protocol.js';
+import type { CommandState, SessionState, LogEntry, ParsedCommand, CommandList, CommandListSummary, ConnectionInput, SavedConnection, SavedConnectionSummary } from '../../shared/types.js';
 import { TTS } from './tts.js';
 import { HandGestureDetector } from './hand-gesture.js';
 
@@ -40,6 +40,10 @@ const confirmPasswordInput = document.getElementById('confirm-password-input')!;
 const passwordField = document.getElementById('password-field') as HTMLInputElement;
 const btnConfirm = document.getElementById('btn-confirm') as HTMLButtonElement;
 const btnSkip = document.getElementById('btn-skip') as HTMLButtonElement;
+const unresolvedBar = document.getElementById('unresolved-bar')!;
+const unresolvedMessage = document.getElementById('unresolved-message')!;
+const btnMarkCompleted = document.getElementById('btn-mark-completed') as HTMLButtonElement;
+const btnMarkFailed = document.getElementById('btn-mark-failed') as HTMLButtonElement;
 const logList = document.getElementById('log-list')!;
 const btnDownloadLog = document.getElementById('btn-download-log') as HTMLButtonElement;
 
@@ -71,7 +75,6 @@ const btnSaveConnection = document.getElementById('btn-save-connection') as HTML
 const passwordDialog = document.getElementById('password-dialog') as HTMLDialogElement;
 const connectPassword = document.getElementById('connect-password') as HTMLInputElement;
 const btnCancelPassword = document.getElementById('btn-cancel-password') as HTMLButtonElement;
-const btnSubmitPassword = document.getElementById('btn-submit-password') as HTMLButtonElement;
 
 // Editor dialog
 const editorDialog = document.getElementById('editor-dialog') as HTMLDialogElement;
@@ -123,13 +126,15 @@ function stopLipSync(): void {
 
 let terminal: Terminal | null = null;
 let fitAddon: FitAddon | null = null;
-let terminalWs: WebSocket | null = null;
-let controlWs: WebSocket | null = null;
-let isPasswordPrompt = false;
-let isWaitingForConfirm = false;
+/** The connection being shown, if any; see RunSession. */
+let current: RunSession | null = null;
 let currentLoadedList: CommandList | null = null;
-let editingConnectionId: number | null = null;
 let currentScreen: 'lists' | 'detail' | 'execution' = 'lists';
+/**
+ * Counts screen changes: a response that arrives after the operator went
+ * somewhere else is dropped instead of replacing what they look at now.
+ */
+let navigation = 0;
 let isEditing = false;
 const tts = new TTS();
 tts.onSpeakStart = () => startLipSync();
@@ -137,88 +142,44 @@ tts.onSpeakEnd = () => stopLipSync();
 const handDetector = new HandGestureDetector();
 let handEnabled = false;
 const logEntries: LogEntry[] = [];
+/** The log pane shows the latest entries; the download has all of them. */
+const MAX_LOG_ROWS = 2000;
 
-// --- REST API: Command Lists ---
+// --- REST API ---
 
-async function apiGetLists(): Promise<CommandListSummary[]> {
-  const res = await fetch('/api/command-lists');
-  return res.json();
-}
-
-async function apiGetList(id: number): Promise<CommandList> {
-  const res = await fetch(`/api/command-lists/${id}`);
-  return res.json();
-}
-
-async function apiCreateList(name: string, content: string): Promise<CommandList> {
-  const res = await fetch('/api/command-lists', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, content }),
+/**
+ * Every request goes through here. A response other than 2xx is an error,
+ * never data: it rejects with the server's message, and the caller's next
+ * step (closing a dialog, leaving edit mode) does not happen.
+ */
+async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   });
-  return res.json();
-}
-
-async function apiUpdateList(id: number, name: string, content: string): Promise<CommandList> {
-  const res = await fetch(`/api/command-lists/${id}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, content }),
-  });
-  return res.json();
-}
-
-async function apiDeleteList(id: number): Promise<void> {
-  await fetch(`/api/command-lists/${id}`, { method: 'DELETE' });
-}
-
-async function apiCopyList(id: number, name: string): Promise<CommandList> {
-  const res = await fetch(`/api/command-lists/${id}/copy`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name }),
-  });
-  return res.json();
-}
-
-// --- REST API: Connections ---
-
-async function apiGetConnections(): Promise<SavedConnectionSummary[]> {
-  const res = await fetch('/api/connections');
-  return res.json();
-}
-
-async function apiGetConnection(id: number): Promise<SavedConnection> {
-  const res = await fetch(`/api/connections/${id}`);
-  return res.json();
-}
-
-async function apiCreateConnection(data: Omit<SavedConnection, 'id' | 'createdAt' | 'updatedAt'>): Promise<SavedConnection> {
-  const res = await fetch('/api/connections', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
-  });
-  return res.json();
-}
-
-async function apiUpdateConnection(id: number, data: Omit<SavedConnection, 'id' | 'createdAt' | 'updatedAt'>): Promise<SavedConnection> {
-  const res = await fetch(`/api/connections/${id}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
-  });
-  return res.json();
-}
-
-async function apiDeleteConnection(id: number): Promise<void> {
-  await fetch(`/api/connections/${id}`, { method: 'DELETE' });
+  if (!res.ok) {
+    const detail = await res.json().then((b: { error?: string }) => b.error, () => undefined);
+    throw new Error(`${method} ${path} failed: ${detail ?? `${res.status} ${res.statusText}`}`);
+  }
+  return (res.status === 204 ? undefined : await res.json()) as T;
 }
 
 // --- Initialization ---
 
 async function bootstrap(): Promise<void> {
+  // Any failure that no caller handled (a request, a load) is shown, not
+  // left in the console while the page looks as if it worked.
+  window.addEventListener('unhandledrejection', (e) => {
+    const message = e.reason instanceof Error ? e.reason.message : String(e.reason);
+    if (currentScreen === 'execution') {
+      addLogEntry({ timestamp: new Date().toISOString(), level: 'error', message });
+    } else {
+      alert(message);
+    }
+  });
   await init();
+  // The container outlives every terminal shown in it.
+  new ResizeObserver(() => fitAddon?.fit()).observe(terminalContainer);
   setupEventListeners();
   showScreen('lists');
   renderListsView();
@@ -242,18 +203,10 @@ function initTerminal(): void {
   terminal.open(terminalContainer);
   fitAddon.fit();
 
-  new ResizeObserver(() => fitAddon?.fit()).observe(terminalContainer);
-
-  terminal.onData((data: string) => {
-    if (terminalWs?.readyState === WebSocket.OPEN) {
-      terminalWs.send(data);
-    }
-  });
+  terminal.onData((data: string) => current?.sendKeys(data));
 
   terminal.onResize(({ cols, rows }: { cols: number; rows: number }) => {
-    if (terminalWs?.readyState === WebSocket.OPEN) {
-      terminalWs.send(JSON.stringify({ type: 'resize', cols, rows }));
-    }
+    current?.send({ type: 'resize', cols, rows });
   });
 }
 
@@ -261,6 +214,7 @@ function initTerminal(): void {
 
 function showScreen(screen: 'lists' | 'detail' | 'execution'): void {
   currentScreen = screen;
+  navigation++;
 
   // Screens
   listScreen.classList.toggle('hidden', screen === 'execution');
@@ -297,98 +251,227 @@ function showScreen(screen: 'lists' | 'detail' | 'execution'): void {
   }
 }
 
-// --- WebSocket ---
+// --- Session ---
 
-function connectTerminalWs(): void {
-  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  terminalWs = new WebSocket(`${protocol}//${location.host}/ws/terminal`);
-  terminalWs.binaryType = 'arraybuffer';
+/**
+ * How long a decision is on screen before it takes an answer. The next
+ * decision can appear within a fraction of a second of the last answer
+ * (Skip, or a command that returns at once), and a second click or key press
+ * meant for the previous one would otherwise answer one the operator has not
+ * read. Applies to every input: buttons, keys and gestures.
+ */
+const ANSWER_DELAY_MS = 400;
 
-  terminalWs.onmessage = (event) => {
-    if (terminal) {
+/** A decision the server is waiting for. Every answer names its step. */
+type Decision =
+  | { kind: 'approval'; step: StepId; password: boolean }
+  | { kind: 'unresolved'; step: StepId; index: number | null };
+
+type Pending = Decision & { answerableAt: number };
+
+/**
+ * One connection to a shell: its socket (control messages as JSON, terminal
+ * data as binary frames), its phase, and the decision it waits for.
+ * Callbacks of a session that is no longer current do nothing, and ending a
+ * session clears everything that acted on it (decision bars, gesture
+ * detection, speech, a typed password) in one place.
+ *
+ * Each pending decision is answered at most once: the answer clears it
+ * before it is sent, and carries the step it answers, so a late or repeated
+ * action (second click, held key, gesture) cannot answer a later decision.
+ *
+ * The session names the saved connection and list; the server loads them.
+ * The secret the operator typed is sent once and not kept.
+ */
+class RunSession {
+  private readonly ws: WebSocket;
+  /** connecting until the server reports `connected`; ended for good after that. */
+  phase: 'connecting' | 'running' | 'ended' = 'connecting';
+  pending: Pending | null = null;
+
+  constructor(connection: number | 'local', secret: string | undefined, private readonly listId: number) {
+    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    this.ws = new WebSocket(`${protocol}//${location.host}/ws/session`);
+    this.ws.binaryType = 'arraybuffer';
+    this.ws.onopen = () => this.send({ type: 'connect', connection, secret });
+    this.ws.onmessage = (event) => {
+      if (current !== this || this.phase === 'ended') return;
       if (event.data instanceof ArrayBuffer) {
-        terminal.write(new Uint8Array(event.data));
+        terminal?.write(new Uint8Array(event.data));
       } else {
-        terminal.write(event.data);
+        this.handle(JSON.parse(event.data) as ServerMessage);
       }
+    };
+    this.ws.onclose = () => this.end('Connection to the server closed');
+  }
+
+  send(msg: ClientMessage): void {
+    if (this.phase !== 'ended' && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+  }
+
+  sendKeys(data: string): void {
+    // The server ignores keystrokes while it waits for an approval or a
+    // password: what runs must be what was approved.
+    if (this.pending?.kind === 'approval') return;
+    if (this.phase !== 'ended' && this.ws.readyState === WebSocket.OPEN) this.ws.send(new TextEncoder().encode(data));
+  }
+
+  /** Approves the pending command, or submits the pending password. */
+  approve(): void {
+    const password = passwordField.value;
+    const p = this.answer('approval');
+    if (p?.kind !== 'approval') return;
+    if (p.password) {
+      this.send({ type: 'confirm-with-password', step: p.step, password });
+    } else {
+      this.send({ type: 'confirm', step: p.step });
+      terminal?.focus();
     }
-  };
-
-  terminalWs.onclose = () => {
-    terminal?.write('\r\n[Terminal connection closed]\r\n');
-  };
-}
-
-function connectControlWs(): void {
-  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  controlWs = new WebSocket(`${protocol}//${location.host}/ws/control`);
-
-  controlWs.onmessage = (event) => {
-    const msg: ServerMessage = JSON.parse(event.data);
-    handleServerMessage(msg);
-  };
-
-  controlWs.onclose = () => {
-    // Connection lost during execution
-  };
-}
-
-function sendControl(msg: ClientMessage): void {
-  if (controlWs?.readyState === WebSocket.OPEN) {
-    controlWs.send(JSON.stringify(msg));
   }
-}
 
-// --- Server Message Handling ---
+  skip(): void {
+    const p = this.answer('approval');
+    if (p) this.send({ type: 'skip', step: p.step });
+  }
 
-function handleServerMessage(msg: ServerMessage): void {
-  switch (msg.type) {
-    case 'connected':
-      connectTerminalWs();
-      // Upload current list and start execution
-      if (currentLoadedList) {
-        sendControl({ type: 'upload-commands', commands: currentLoadedList.content });
-        sendControl({ type: 'start' });
+  resolve(result: 'completed' | 'failed'): void {
+    const p = this.answer('unresolved');
+    if (p) this.send({ type: 'resolve', step: p.step, result });
+  }
+
+  /** Stops the run, or the connection attempt if it is not connected yet. */
+  abort(): void {
+    if (this.phase === 'connecting') {
+      this.send({ type: 'disconnect' });
+      this.end('Connection cancelled');
+      this.ws.close();
+      return;
+    }
+    this.pending = null;
+    hideDecisionBars();
+    this.send({ type: 'abort' });
+  }
+
+  /** Ends the session on purpose (Finish, Back). */
+  close(): void {
+    this.send({ type: 'disconnect' });
+    this.end(null);
+    this.ws.close();
+  }
+
+  /** Takes the pending decision of `kind` if it can be answered now. */
+  private answer(kind: Decision['kind']): Pending | null {
+    const p = this.pending;
+    if (p?.kind !== kind || performance.now() < p.answerableAt) return null;
+    this.pending = null;
+    hideDecisionBars();
+    return p;
+  }
+
+  /** Waits for the operator's answer to `decision`, from ANSWER_DELAY_MS on. */
+  private ask(decision: Decision): void {
+    const p: Pending = { ...decision, answerableAt: performance.now() + ANSWER_DELAY_MS };
+    this.pending = p;
+    setTimeout(() => {
+      if (this.pending === p) setDecisionButtonsEnabled(true);
+    }, ANSWER_DELAY_MS);
+  }
+
+  /** The session is over, for whatever reason. Idempotent. */
+  private end(reason: string | null): void {
+    if (this.phase === 'ended') return;
+    this.phase = 'ended';
+    this.pending = null;
+    if (current !== this) return;
+    hideDecisionBars();
+    tts.stop();
+    if (reason) {
+      addLogEntry({ timestamp: new Date().toISOString(), level: 'warn', message: `Session ended: ${reason}` });
+      showFinishButton();
+    }
+  }
+
+  private handle(msg: ServerMessage): void {
+    switch (msg.type) {
+      case 'connected':
+        this.phase = 'running';
+        this.send({ type: 'start', listId: this.listId });
+        break;
+
+      case 'prompt-host-key': {
+        const question = msg.known
+          ? `WARNING: the host key of ${msg.host} has changed.\n\nTrusted: ${msg.known}\nNow:     ${msg.fingerprint}\n\nThis can mean someone is intercepting the connection. Connect anyway and trust the new key?`
+          : `First connection to ${msg.host}.\n\nHost key: ${msg.fingerprint}\n\nTrust this key and connect?`;
+        if (confirm(question)) this.send({ type: 'trust-host-key', fingerprint: msg.fingerprint });
+        else this.abort();
+        break;
       }
-      break;
 
-    case 'disconnected':
-      terminalWs?.close();
-      break;
+      case 'disconnected':
+        this.end(msg.reason);
+        break;
 
-    case 'state-update':
-      renderState(msg.state);
-      break;
+      case 'state-update':
+        renderState(msg.state);
+        if (msg.state.phase === 'failed' || msg.state.phase === 'aborted') {
+          this.pending = null;
+          hideDecisionBars();
+          showFinishButton();
+        }
+        break;
 
-    case 'log':
-      addLogEntry(msg.entry);
-      break;
+      case 'log':
+        addLogEntry(msg.entry);
+        break;
 
-    case 'prompt-confirm':
-      showConfirmBar(msg.command, msg.comments, false);
-      break;
+      case 'prompt-confirm':
+      case 'prompt-password': {
+        const password = msg.type === 'prompt-password';
+        this.ask({ kind: 'approval', step: msg.step, password });
+        showConfirmBar(msg.command, msg.comments, password);
+        if (!password) watchForGesture(this, msg.step);
+        break;
+      }
 
-    case 'prompt-password':
-      showConfirmBar(msg.command, msg.comments, true);
-      break;
+      case 'prompt-unresolved':
+        this.ask({ kind: 'unresolved', step: msg.step, index: msg.index });
+        showUnresolvedBar(msg);
+        break;
 
-    case 'command-complete':
-      hideConfirmBar();
-      break;
+      case 'decision-withdrawn':
+        if (this.pending?.step === msg.step) {
+          this.pending = null;
+          hideDecisionBars();
+          addLogEntry({ timestamp: new Date().toISOString(), level: 'warn', message: `Decision withdrawn: ${msg.reason}` });
+        }
+        break;
 
-    case 'session-complete':
-      hideConfirmBar();
-      isWaitingForConfirm = false;
-      addLogEntry({ timestamp: new Date().toISOString(), level: 'info', message: '=== Migration completed ===' });
-      // Show Finish button
-      btnFinish.classList.remove('hidden');
-      btnAbort.classList.add('hidden');
-      break;
+      case 'session-complete':
+        this.pending = null;
+        hideDecisionBars();
+        addLogEntry({ timestamp: new Date().toISOString(), level: 'info', message: '=== Run finished (exit statuses not checked) ===' });
+        showFinishButton();
+        break;
 
-    case 'error':
-      addLogEntry({ timestamp: new Date().toISOString(), level: 'error', message: msg.message });
-      break;
+      case 'error':
+        addLogEntry({ timestamp: new Date().toISOString(), level: 'error', message: msg.message });
+        break;
+    }
   }
+}
+
+/** Approves `step` on a deliberate thumbs-up, if hand gestures are on. */
+function watchForGesture(session: RunSession, step: StepId): void {
+  if (!handEnabled) return;
+  handDetector.start(() => {
+    const p = session.pending;
+    if (current === session && p?.kind === 'approval' && !p.password && p.step === step) session.approve();
+  });
+}
+
+function showFinishButton(): void {
+  btnFinish.classList.remove('hidden');
+  btnAbort.classList.add('hidden');
 }
 
 // --- UI Updates ---
@@ -424,6 +507,13 @@ function renderState(state: SessionState): void {
           : cs.command.content,
     );
     div.appendChild(text);
+    const outcome = outcomeLabel(cs);
+    if (outcome) {
+      const label = document.createElement('span');
+      label.className = 'cmd-outcome';
+      label.textContent = outcome;
+      div.appendChild(label);
+    }
     commandListEl.appendChild(div);
 
     if (cs.status === 'confirming' || cs.status === 'executing') {
@@ -432,10 +522,23 @@ function renderState(state: SessionState): void {
   }
 }
 
-function showConfirmBar(command: ParsedCommand, comments: string[], isPassword: boolean): void {
-  isWaitingForConfirm = true;
-  isPasswordPrompt = isPassword;
+/**
+ * What is known about how a step ended: what was observed, never more. A
+ * returned prompt does not mean the command succeeded.
+ */
+function outcomeLabel({ command, status, outcome }: CommandState): string | null {
+  if (command.type === 'password') {
+    return status === 'completed' ? 'sent' : status === 'skipped' ? 'not sent' : null;
+  }
+  if (status === 'skipped') return 'skipped';
+  if (status === 'unresolved') return 'no prompt yet';
+  if (!outcome) return null;
+  if (outcome.basis === 'shell-prompt') return 'prompt returned';
+  return outcome.result === 'completed' ? 'marked completed' : 'marked failed';
+}
 
+function showConfirmBar(command: ParsedCommand, comments: string[], isPassword: boolean): void {
+  unresolvedBar.classList.add('hidden');
   confirmBar.classList.remove('hidden');
 
   if (comments.length > 0) {
@@ -455,28 +558,46 @@ function showConfirmBar(command: ParsedCommand, comments: string[], isPassword: 
     passwordField.value = '';
     passwordField.focus();
     btnConfirm.textContent = 'Confirm (Enter)';
-    btnConfirm.disabled = false;
   } else {
     confirmCommand.textContent = `$ ${command.content}`;
     confirmPasswordInput.classList.add('hidden');
     btnConfirm.textContent = 'OK (Enter)';
-    btnConfirm.disabled = false;
-  }
-
-  btnSkip.disabled = false;
-
-  // Start hand gesture detection for non-password confirms
-  if (handEnabled && !isPassword) {
-    handDetector.start();
   }
 }
 
-function hideConfirmBar(): void {
-  isWaitingForConfirm = false;
-  isPasswordPrompt = false;
+/** The expected prompt did not appear in time: the operator decides what happened. */
+function showUnresolvedBar({ index, expecting, waitedMs }: Extract<ServerMessage, { type: 'prompt-unresolved' }>): void {
   confirmBar.classList.add('hidden');
+  unresolvedBar.classList.remove('hidden');
+  const seconds = Math.round(waitedMs / 1000);
+  if (index === null) {
+    unresolvedMessage.textContent = `No shell prompt detected after ${seconds} s. If the shell is ready, proceed; the prompt pattern may not match it.`;
+    btnMarkCompleted.textContent = 'Proceed';
+    btnMarkFailed.textContent = 'Stop the run';
+  } else if (expecting === 'password-prompt') {
+    unresolvedMessage.textContent = `No password prompt for ${seconds} s: the command may still be running, or may not ask for the password. Wait, or decide how it ended.`;
+    btnMarkCompleted.textContent = 'Mark completed';
+    btnMarkFailed.textContent = 'Mark failed';
+  } else {
+    unresolvedMessage.textContent = `No prompt for ${seconds} s: the command may still be running. Wait, or decide how it ended.`;
+    btnMarkCompleted.textContent = 'Mark completed';
+    btnMarkFailed.textContent = 'Mark failed';
+  }
+}
+
+/** Hides every decision the operator was asked for, forgets a typed password, and stops watching for gestures. */
+function hideDecisionBars(): void {
+  passwordField.value = '';
+  confirmBar.classList.add('hidden');
+  unresolvedBar.classList.add('hidden');
   mascotBubble.classList.add('hidden');
+  setDecisionButtonsEnabled(false);
   handDetector.stop();
+}
+
+/** The decision buttons take clicks only once the decision can be answered. */
+function setDecisionButtonsEnabled(enabled: boolean): void {
+  for (const button of [btnConfirm, btnSkip, btnMarkCompleted, btnMarkFailed]) button.disabled = !enabled;
 }
 
 function addLogEntry(entry: LogEntry): void {
@@ -494,6 +615,7 @@ function addLogEntry(entry: LogEntry): void {
 
   div.appendChild(document.createTextNode(entry.message));
   logList.appendChild(div);
+  while (logList.childElementCount > MAX_LOG_ROWS) logList.firstElementChild!.remove();
   logList.scrollTop = logList.scrollHeight;
 }
 
@@ -537,7 +659,7 @@ function renderCommandPreview(container: HTMLElement, commands: ParsedCommand[])
 // --- Command List Management ---
 
 async function renderListsView(): Promise<void> {
-  const lists = await apiGetLists();
+  const lists = await api<CommandListSummary[]>('GET', '/api/command-lists');
   listsContainer.innerHTML = '';
 
   if (lists.length === 0) {
@@ -549,10 +671,7 @@ async function renderListsView(): Promise<void> {
 
       const info = document.createElement('div');
       info.className = 'list-info';
-      info.addEventListener('click', async () => {
-        const list = await apiGetList(item.id);
-        openDetailView(list);
-      });
+      info.addEventListener('click', () => openList(item.id));
 
       const name = document.createElement('span');
       name.className = 'list-name';
@@ -579,6 +698,12 @@ async function renderListsView(): Promise<void> {
       listsContainer.appendChild(row);
     }
   }
+}
+
+async function openList(id: number): Promise<void> {
+  const seq = ++navigation;
+  const list = await api<CommandList>('GET', `/api/command-lists/${id}`);
+  if (seq === navigation) openDetailView(list);
 }
 
 function openDetailView(list: CommandList): void {
@@ -610,7 +735,7 @@ function exitEditMode(): void {
 async function saveInlineEdit(): Promise<void> {
   if (!currentLoadedList) return;
   const content = detailEditor.value;
-  const list = await apiUpdateList(currentLoadedList.id, currentLoadedList.name, content);
+  const list = await api<CommandList>('PUT', `/api/command-lists/${currentLoadedList.id}`, { name: currentLoadedList.name, content });
   currentLoadedList = list;
   renderCommandPreview(detailCommandList, parseCommandsForPreview(list.content));
   exitEditMode();
@@ -627,7 +752,7 @@ function showContextMenu(item: CommandListSummary, anchor: HTMLElement): void {
   btnCopy.textContent = 'Copy';
   btnCopy.addEventListener('click', async () => {
     menu.remove();
-    await apiCopyList(item.id, `${item.name} - Copy`);
+    await api('POST', `/api/command-lists/${item.id}/copy`, { name: `${item.name} - Copy` });
     await renderListsView();
   });
   menu.appendChild(btnCopy);
@@ -639,7 +764,7 @@ function showContextMenu(item: CommandListSummary, anchor: HTMLElement): void {
   btnDel.addEventListener('click', async () => {
     menu.remove();
     if (confirm(`Delete "${item.name}"?`)) {
-      await apiDeleteList(item.id);
+      await api('DELETE', `/api/command-lists/${item.id}`);
       if (currentLoadedList?.id === item.id) {
         currentLoadedList = null;
         showScreen('lists');
@@ -678,7 +803,7 @@ async function saveNewList(): Promise<void> {
     editorName.focus();
     return;
   }
-  const list = await apiCreateList(name, '');
+  const list = await api<CommandList>('POST', '/api/command-lists', { name, content: '' });
   editorDialog.close();
   openDetailView(list);
   enterEditMode();
@@ -687,7 +812,7 @@ async function saveNewList(): Promise<void> {
 // --- Connection Management ---
 
 async function openConnectionSelectDialog(): Promise<void> {
-  const connections = await apiGetConnections();
+  const connections = await api<SavedConnectionSummary[]>('GET', '/api/connections');
   connectionListContainer.innerHTML = '';
 
   if (connections.length === 0) {
@@ -701,7 +826,7 @@ async function openConnectionSelectDialog(): Promise<void> {
       info.className = 'connection-info';
       info.addEventListener('click', () => {
         connectionSelectDialog.close();
-        startExecution(conn.id);
+        void startExecution(conn);
       });
 
       const name = document.createElement('span');
@@ -723,7 +848,7 @@ async function openConnectionSelectDialog(): Promise<void> {
       btnDel.addEventListener('click', async (e) => {
         e.stopPropagation();
         if (confirm(`Delete connection "${conn.name}"?`)) {
-          await apiDeleteConnection(conn.id);
+          await api('DELETE', `/api/connections/${conn.id}`);
           await openConnectionSelectDialog();
         }
       });
@@ -736,47 +861,23 @@ async function openConnectionSelectDialog(): Promise<void> {
   connectionSelectDialog.showModal();
 }
 
-function openConnectionEditDialog(conn?: SavedConnection): void {
-  const setConnectionType = (type: 'ssh' | 'local') => {
-    const radio = document.querySelector(`input[name="conn-type"][value="${type}"]`) as HTMLInputElement;
-    if (radio) radio.checked = true;
-    connSshFields.classList.toggle('hidden', type !== 'ssh');
-    connLocalFields.classList.toggle('hidden', type !== 'local');
-  };
-
-  if (conn) {
-    connectionEditTitle.textContent = 'Edit Connection';
-    connName.value = conn.name;
-    setConnectionType(conn.connectionType);
-    connHost.value = conn.host;
-    connPort.value = String(conn.port);
-    connUsername.value = conn.username;
-    const authRadio = document.querySelector(`input[name="conn-auth-method"][value="${conn.authMethod}"]`) as HTMLInputElement | null;
-    if (authRadio) authRadio.checked = true;
-    connKeyGroup.classList.toggle('hidden', conn.authMethod !== 'privateKey');
-    connKey.value = conn.privateKey ?? '';
-    connShellPath.value = conn.shellPath ?? '';
-    connWorkingDir.value = conn.workingDir ?? '';
-    connPromptPattern.value = conn.promptPattern ?? '';
-    const skinRadio = document.querySelector(`input[name="conn-skin"][value="${conn.terminalSkin ?? ''}"]`) as HTMLInputElement | null;
-    if (skinRadio) skinRadio.checked = true;
-    editingConnectionId = conn.id;
-  } else {
-    connectionEditTitle.textContent = 'New Connection';
-    connName.value = '';
-    setConnectionType('ssh');
-    connHost.value = '';
-    connPort.value = '22';
-    connUsername.value = '';
-    (document.querySelector('input[name="conn-auth-method"][value="password"]') as HTMLInputElement).checked = true;
-    connKeyGroup.classList.add('hidden');
-    connKey.value = '';
-    connShellPath.value = '';
-    connWorkingDir.value = '';
-    connPromptPattern.value = '';
-    (document.querySelector('input[name="conn-skin"][value=""]') as HTMLInputElement).checked = true;
-    editingConnectionId = null;
-  }
+/** The dialog for a new connection. */
+function openConnectionEditDialog(): void {
+  connectionEditTitle.textContent = 'New Connection';
+  connName.value = '';
+  (document.querySelector('input[name="conn-type"][value="ssh"]') as HTMLInputElement).checked = true;
+  connSshFields.classList.remove('hidden');
+  connLocalFields.classList.add('hidden');
+  connHost.value = '';
+  connPort.value = '22';
+  connUsername.value = '';
+  (document.querySelector('input[name="conn-auth-method"][value="password"]') as HTMLInputElement).checked = true;
+  connKeyGroup.classList.add('hidden');
+  connKey.value = '';
+  connShellPath.value = '';
+  connWorkingDir.value = '';
+  connPromptPattern.value = '';
+  (document.querySelector('input[name="conn-skin"][value=""]') as HTMLInputElement).checked = true;
   connectionEditDialog.showModal();
   connName.focus();
 }
@@ -794,7 +895,7 @@ async function saveConnection(): Promise<void> {
   }
 
   const authMethod = (document.querySelector('input[name="conn-auth-method"]:checked') as HTMLInputElement).value as 'password' | 'privateKey';
-  const data = {
+  const data: ConnectionInput = {
     name,
     connectionType,
     host: connHost.value.trim(),
@@ -808,127 +909,64 @@ async function saveConnection(): Promise<void> {
     terminalSkin: (document.querySelector('input[name="conn-skin"]:checked') as HTMLInputElement).value || undefined,
   };
 
-  if (editingConnectionId !== null) {
-    await apiUpdateConnection(editingConnectionId, data);
-  } else {
-    await apiCreateConnection(data);
-  }
-
+  await api<SavedConnection>('POST', '/api/connections', data);
+  // The key now lives on the server only.
+  connKey.value = '';
   connectionEditDialog.close();
   await openConnectionSelectDialog();
 }
 
 // --- Execution ---
 
-function startLocalShell(): void {
-  const conn: SavedConnection = {
-    id: 0,
-    name: 'Local Shell',
-    connectionType: 'local',
-    host: '',
-    port: 0,
-    username: '',
-    authMethod: 'password',
-    createdAt: '',
-    updatedAt: '',
-  };
-  connectWithConfig(conn);
-}
-
-async function startExecution(connectionId: number): Promise<void> {
-  const conn = await apiGetConnection(connectionId);
-
-  if (conn.connectionType === 'local') {
-    // Local shell: no password needed
-    connectWithConfig(conn);
-    return;
-  }
-
-  if (conn.authMethod === 'password') {
-    // Ask for password
-    connectPassword.value = '';
-    passwordDialog.showModal();
-    connectPassword.focus();
-
-    const doConnect = () => {
-      passwordDialog.close();
+/**
+ * Asks for the connection's password. Resolves with it, or with null when
+ * the dialog is closed any other way (Cancel, Escape). The field is emptied
+ * either way: the password is not kept in the page.
+ */
+function askPassword(): Promise<string | null> {
+  connectPassword.value = '';
+  passwordDialog.returnValue = '';
+  passwordDialog.showModal();
+  connectPassword.focus();
+  return new Promise((resolve) => {
+    passwordDialog.addEventListener('close', () => {
       const password = connectPassword.value;
-      connectWithConfig(conn, password);
-    };
-
-    // One-time handlers
-    const submitHandler = () => {
-      btnSubmitPassword.removeEventListener('click', submitHandler);
-      btnCancelPassword.removeEventListener('click', cancelHandler);
-      connectPassword.removeEventListener('keydown', keyHandler);
-      doConnect();
-    };
-    const cancelHandler = () => {
-      btnSubmitPassword.removeEventListener('click', submitHandler);
-      btnCancelPassword.removeEventListener('click', cancelHandler);
-      connectPassword.removeEventListener('keydown', keyHandler);
-      passwordDialog.close();
-    };
-    const keyHandler = (e: KeyboardEvent) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        submitHandler();
-      }
-    };
-    btnSubmitPassword.addEventListener('click', submitHandler);
-    btnCancelPassword.addEventListener('click', cancelHandler);
-    connectPassword.addEventListener('keydown', keyHandler);
-  } else {
-    connectWithConfig(conn);
-  }
+      connectPassword.value = '';
+      resolve(passwordDialog.returnValue === 'connect' ? password : null);
+    }, { once: true });
+  });
 }
 
-function connectWithConfig(conn: SavedConnection, password?: string): void {
+async function startExecution(conn: SavedConnectionSummary | null): Promise<void> {
+  let secret: string | undefined;
+  if (conn?.connectionType === 'ssh' && conn.authMethod === 'password') {
+    const password = await askPassword();
+    if (password === null) return;
+    secret = password;
+  }
+  if (!currentLoadedList) return;
+
   // Clear previous state
   logEntries.length = 0;
   logList.innerHTML = '';
   btnDownloadLog.disabled = true;
-  hideConfirmBar();
+  hideDecisionBars();
 
-  // Apply terminal skin
-  terminalContainer.dataset.skin = conn.terminalSkin || '';
-
-  // Initialize terminal if needed
+  terminalContainer.dataset.skin = conn?.terminalSkin || '';
   initTerminal();
-
-  // Switch to execution screen
   showScreen('execution');
-  headerTitle.textContent = `${currentLoadedList?.name ?? 'Running'} @ ${conn.name}`;
-
+  headerTitle.textContent = `${currentLoadedList.name} @ ${conn?.name ?? 'Local Shell'}`;
   // Fit terminal after screen switch
   setTimeout(() => fitAddon?.fit(), 50);
 
-  // Connect
-  const config: ConnectionConfig = {
-    type: conn.connectionType,
-    host: conn.host,
-    port: conn.port,
-    username: conn.username,
-    authMethod: conn.authMethod,
-    password,
-    privateKey: conn.privateKey,
-    promptPattern: conn.promptPattern,
-    shellPath: conn.shellPath,
-    workingDir: conn.workingDir,
-  };
-
-  connectControlWs();
-  controlWs!.onopen = () => {
-    sendControl({ type: 'connect', config });
-  };
+  current?.close();
+  current = new RunSession(conn?.id ?? 'local', secret, currentLoadedList.id);
 }
 
 function finishExecution(): void {
-  sendControl({ type: 'disconnect' });
-  terminalWs?.close();
-  controlWs?.close();
-  terminalWs = null;
-  controlWs = null;
+  current?.close();
+  current = null;
+  tts.stop();
 
   // Destroy terminal so a fresh one is created next time
   if (terminal) {
@@ -955,7 +993,7 @@ function setupEventListeners(): void {
     } else if (currentScreen === 'execution') {
       // During execution, back = abort
       if (confirm('Abort and go back?')) {
-        sendControl({ type: 'abort' });
+        current?.abort();
         finishExecution();
       }
     }
@@ -974,11 +1012,9 @@ function setupEventListeners(): void {
 
   // Abort
   btnAbort.addEventListener('click', () => {
-    if (confirm('Abort migration?')) {
-      sendControl({ type: 'abort' });
-      hideConfirmBar();
-      btnFinish.classList.remove('hidden');
-      btnAbort.classList.add('hidden');
+    if (confirm('Abort the run?')) {
+      current?.abort();
+      showFinishButton();
     }
   });
 
@@ -993,7 +1029,7 @@ function setupEventListeners(): void {
   btnCancelSelect.addEventListener('click', () => connectionSelectDialog.close());
   btnLocalShell.addEventListener('click', () => {
     connectionSelectDialog.close();
-    startLocalShell();
+    void startExecution(null);
   });
   btnNewConnection.addEventListener('click', () => {
     connectionSelectDialog.close();
@@ -1001,6 +1037,8 @@ function setupEventListeners(): void {
   });
 
   // Connection edit dialog
+  btnCancelPassword.addEventListener('click', () => passwordDialog.close());
+
   btnCancelConnEdit.addEventListener('click', () => {
     connectionEditDialog.close();
     openConnectionSelectDialog();
@@ -1024,27 +1062,11 @@ function setupEventListeners(): void {
     });
   });
 
-  // Confirm
-  btnConfirm.addEventListener('click', () => {
-    if (!isWaitingForConfirm) return;
-    if (isPasswordPrompt) {
-      sendControl({ type: 'confirm-with-password', password: passwordField.value });
-    } else {
-      sendControl({ type: 'confirm' });
-      hideConfirmBar();
-      terminal?.focus();
-    }
-    btnConfirm.disabled = true;
-    btnSkip.disabled = true;
-    isWaitingForConfirm = false;
-  });
-
-  // Skip
-  btnSkip.addEventListener('click', () => {
-    if (!isWaitingForConfirm) return;
-    sendControl({ type: 'skip' });
-    isWaitingForConfirm = false;
-  });
+  // Decisions
+  btnConfirm.addEventListener('click', () => current?.approve());
+  btnSkip.addEventListener('click', () => current?.skip());
+  btnMarkCompleted.addEventListener('click', () => current?.resolve('completed'));
+  btnMarkFailed.addEventListener('click', () => current?.resolve('failed'));
 
   // TTS toggle
   btnTtsToggle.addEventListener('click', () => {
@@ -1053,24 +1075,37 @@ function setupEventListeners(): void {
   });
 
   // Hand gesture toggle
+  // What the camera currently sees, for the operator (tooltip) and for
+  // tests (data attribute).
+  handDetector.onRecognized = ({ label, score }) => {
+    btnHandToggle.dataset.gesture = label;
+    btnHandToggle.title = `Hand gesture: ${score === null ? 'no hand' : `${label} (${score.toFixed(2)})`}`;
+  };
   btnHandToggle.addEventListener('click', async () => {
-    if (!handEnabled) {
-      try {
-        await handDetector.init();
-        handDetector.onThumbsUp = () => {
-          if (isWaitingForConfirm && !isPasswordPrompt) {
-            btnConfirm.click();
-          }
-        };
-        handEnabled = true;
-        btnHandToggle.style.opacity = '1';
-      } catch (err) {
-        console.error('Hand gesture init failed:', err);
-      }
-    } else {
+    if (handEnabled) {
       handDetector.dispose();
       handEnabled = false;
       btnHandToggle.style.opacity = '0.4';
+      return;
+    }
+    // Disabled while loading, so repeated clicks do not start it twice.
+    btnHandToggle.disabled = true;
+    try {
+      await handDetector.init();
+      handEnabled = true;
+      btnHandToggle.style.opacity = '1';
+      // A confirmation may already be waiting; watch for it right away.
+      const p = current?.pending;
+      if (current && p?.kind === 'approval' && !p.password) watchForGesture(current, p.step);
+    } catch (err) {
+      console.error('Hand gesture init failed:', err);
+      addLogEntry({
+        timestamp: new Date().toISOString(),
+        level: 'error',
+        message: `Hand gestures unavailable: ${(err as Error).message || err}`,
+      });
+    } finally {
+      btnHandToggle.disabled = false;
     }
   });
   btnHandToggle.style.opacity = '0.4';
@@ -1089,30 +1124,53 @@ function setupEventListeners(): void {
     URL.revokeObjectURL(url);
   });
 
-  // Keyboard shortcuts
-  document.addEventListener('keydown', (e) => {
+  // Keyboard shortcuts. While a command awaits approval, Enter, S and Escape
+  // mean approve, skip and abort, and nothing else: the listener runs in the
+  // capture phase and stops the event, so the terminal (which has focus after
+  // every approval) does not also send the key to the shell.
+  //
+  // One press answers one decision. A key that answered stays "used" until it
+  // is released: its auto-repeat neither answers the next decision nor
+  // reaches the terminal, and a key already held when a decision appears
+  // (a repeat event) does not answer it.
+  const usedKeys = new Set<string>();
+  window.addEventListener('keyup', (e) => usedKeys.delete(e.code), { capture: true });
+  window.addEventListener('blur', () => usedKeys.clear());
+
+  window.addEventListener('keydown', (e) => {
+    if (usedKeys.has(e.code)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    const pending = current?.pending;
+    const approval = pending?.kind === 'approval' ? pending : null;
+
     const active = document.activeElement;
     if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
-      if (e.key === 'Enter' && active === passwordField && isWaitingForConfirm && isPasswordPrompt) {
+      if (e.key === 'Enter' && active === passwordField && approval?.password) {
         e.preventDefault();
-        btnConfirm.click();
+        if (e.repeat) return;
+        usedKeys.add(e.code);
+        current!.approve();
       }
       return;
     }
 
-    if (isWaitingForConfirm) {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        btnConfirm.click();
-      } else if (e.key === 's' || e.key === 'S') {
-        e.preventDefault();
-        btnSkip.click();
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        btnAbort.click();
-      }
-    }
-  });
+    if (!approval || approval.password || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    const action =
+      e.key === 'Enter' ? () => current!.approve() :
+      e.key === 's' || e.key === 'S' ? () => current!.skip() :
+      e.key === 'Escape' ? () => btnAbort.click() :
+      null;
+    if (!action) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (e.repeat) return;
+    // Escape opens a confirmation dialog, which can swallow its keyup.
+    if (e.key !== 'Escape') usedKeys.add(e.code);
+    action();
+  }, { capture: true });
 }
 
 // Bootstrap

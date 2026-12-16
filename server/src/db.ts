@@ -1,18 +1,14 @@
 import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
-import { fileURLToPath } from 'url';
-import type { CommandList, CommandListSummary, SavedConnection, SavedConnectionSummary } from '../../shared/types.js';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.join(__dirname, '../../data');
-const DB_PATH = path.join(DATA_DIR, 'semi-automatty.db');
+import type { CommandList, CommandListSummary, ConnectionInput, SavedConnection, SavedConnectionSummary } from '../../shared/types.js';
 
 let db: Database.Database;
 
-export function initDB(): void {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  db = new Database(DB_PATH);
+export function initDB(dataDir: string): void {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const dbPath = path.join(dataDir, 'semi-automatty.db');
+  db = new Database(dbPath);
   db.pragma('journal_mode = WAL');
 
   db.exec(`
@@ -58,8 +54,15 @@ export function initDB(): void {
   if (!colNames.has('terminal_skin')) {
     db.exec("ALTER TABLE connections ADD COLUMN terminal_skin TEXT");
   }
+  if (!colNames.has('host_key')) {
+    db.exec("ALTER TABLE connections ADD COLUMN host_key TEXT");
+  }
 
-  console.log(`[db] Initialized at ${DB_PATH}`);
+  console.log(`[db] Initialized at ${dbPath}`);
+}
+
+export function closeDB(): void {
+  db?.close();
 }
 
 export function getAllLists(): CommandListSummary[] {
@@ -118,54 +121,66 @@ export function duplicateList(id: number, newName: string): CommandList | undefi
 interface ConnectionRow {
   id: number;
   name: string;
-  connection_type: string;
+  connection_type: 'ssh' | 'local';
   host: string;
   port: number;
   username: string;
-  auth_method: string;
+  auth_method: 'password' | 'privateKey';
   private_key: string | null;
   prompt_pattern: string | null;
   shell_path: string | null;
   working_dir: string | null;
   terminal_skin: string | null;
+  host_key: string | null;
   created_at: string;
   updated_at: string;
 }
 
-function rowToConnection(row: ConnectionRow): SavedConnection {
+/** A saved connection with what only the server uses: the key and the trusted host key. */
+export interface StoredConnection extends SavedConnection {
+  privateKey?: string;
+  /** SHA256 fingerprint of the host key the operator trusted. */
+  hostKey?: string;
+}
+
+function rowToConnection(row: ConnectionRow): StoredConnection {
   return {
     id: row.id,
     name: row.name,
-    connectionType: row.connection_type as 'ssh' | 'local',
+    connectionType: row.connection_type,
     host: row.host,
     port: row.port,
     username: row.username,
-    authMethod: row.auth_method as 'password' | 'privateKey',
+    authMethod: row.auth_method,
+    hasPrivateKey: row.private_key !== null,
     privateKey: row.private_key ?? undefined,
     promptPattern: row.prompt_pattern ?? undefined,
     shellPath: row.shell_path ?? undefined,
     workingDir: row.working_dir ?? undefined,
     terminalSkin: row.terminal_skin ?? undefined,
+    hostKey: row.host_key ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
-export function getAllConnections(): SavedConnectionSummary[] {
-  const rows = db.prepare(
-    'SELECT id, name, connection_type, host, username FROM connections ORDER BY updated_at DESC',
-  ).all() as Array<{ id: number; name: string; connection_type: string; host: string; username: string }>;
-
-  return rows.map((r) => ({
-    id: r.id,
-    name: r.name,
-    connectionType: r.connection_type as 'ssh' | 'local',
-    host: r.host,
-    username: r.username,
-  }));
+/** What the API may return: no secrets. */
+export function publicConnection({ privateKey: _key, hostKey: _hostKey, ...conn }: StoredConnection): SavedConnection {
+  return conn;
 }
 
-export function getConnection(id: number): SavedConnection | undefined {
+export function getAllConnections(): SavedConnectionSummary[] {
+  const rows = db.prepare(
+    'SELECT * FROM connections ORDER BY updated_at DESC',
+  ).all() as ConnectionRow[];
+
+  return rows.map((row) => {
+    const { id, name, connectionType, host, username, authMethod, terminalSkin } = rowToConnection(row);
+    return { id, name, connectionType, host, username, authMethod, terminalSkin };
+  });
+}
+
+export function getConnection(id: number): StoredConnection | undefined {
   const row = db.prepare(
     'SELECT * FROM connections WHERE id = ?',
   ).get(id) as ConnectionRow | undefined;
@@ -174,29 +189,60 @@ export function getConnection(id: number): SavedConnection | undefined {
   return rowToConnection(row);
 }
 
-export function createConnection(
-  name: string, connectionType: string, host: string, port: number, username: string,
-  authMethod: string, privateKey?: string, promptPattern?: string,
-  shellPath?: string, workingDir?: string, terminalSkin?: string,
-): SavedConnection {
+function params(c: ConnectionInput) {
+  return {
+    name: c.name,
+    connection_type: c.connectionType,
+    host: c.host,
+    port: c.port,
+    username: c.username,
+    auth_method: c.authMethod,
+    private_key: c.authMethod === 'privateKey' ? c.privateKey ?? null : null,
+    prompt_pattern: c.promptPattern ?? null,
+    shell_path: c.shellPath ?? null,
+    working_dir: c.workingDir ?? null,
+    terminal_skin: c.terminalSkin ?? null,
+  };
+}
+
+export function createConnection(input: ConnectionInput): StoredConnection {
   const result = db.prepare(
-    'INSERT INTO connections (name, connection_type, host, port, username, auth_method, private_key, prompt_pattern, shell_path, working_dir, terminal_skin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-  ).run(name, connectionType, host, port, username, authMethod, privateKey ?? null, promptPattern ?? null, shellPath ?? null, workingDir ?? null, terminalSkin ?? null);
+    `INSERT INTO connections (name, connection_type, host, port, username, auth_method, private_key, prompt_pattern, shell_path, working_dir, terminal_skin)
+     VALUES (@name, @connection_type, @host, @port, @username, @auth_method, @private_key, @prompt_pattern, @shell_path, @working_dir, @terminal_skin)`,
+  ).run(params(input));
 
   return getConnection(Number(result.lastInsertRowid))!;
 }
 
-export function updateConnection(
-  id: number, name: string, connectionType: string, host: string, port: number, username: string,
-  authMethod: string, privateKey?: string, promptPattern?: string,
-  shellPath?: string, workingDir?: string, terminalSkin?: string,
-): SavedConnection | undefined {
+/**
+ * Updates a connection. A private key left out keeps the stored one (the
+ * client never has it); switching to password authentication drops it. The
+ * trusted host key is kept only while host and port stay the same.
+ */
+export function updateConnection(id: number, input: ConnectionInput): StoredConnection | undefined {
   const changes = db.prepare(
-    "UPDATE connections SET name = ?, connection_type = ?, host = ?, port = ?, username = ?, auth_method = ?, private_key = ?, prompt_pattern = ?, shell_path = ?, working_dir = ?, terminal_skin = ?, updated_at = datetime('now') WHERE id = ?",
-  ).run(name, connectionType, host, port, username, authMethod, privateKey ?? null, promptPattern ?? null, shellPath ?? null, workingDir ?? null, terminalSkin ?? null, id).changes;
+    `UPDATE connections SET
+       name = @name, connection_type = @connection_type, username = @username, auth_method = @auth_method,
+       private_key = CASE WHEN @auth_method = 'privateKey' THEN coalesce(@private_key, private_key) END,
+       host_key = CASE WHEN host = @host AND port = @port THEN host_key END,
+       host = @host, port = @port,
+       prompt_pattern = @prompt_pattern, shell_path = @shell_path, working_dir = @working_dir,
+       terminal_skin = @terminal_skin, updated_at = datetime('now')
+     WHERE id = @id`,
+  ).run({ ...params(input), id }).changes;
 
   if (changes === 0) return undefined;
   return getConnection(id);
+}
+
+/**
+ * Trusts a host key for the address it was seen at. Returns false when the
+ * connection no longer has that address (edited or deleted since): the key
+ * says nothing about the new one.
+ */
+export function setHostKey(at: { id: number; host: string; port: number }, fingerprint: string): boolean {
+  return db.prepare('UPDATE connections SET host_key = ? WHERE id = ? AND host = ? AND port = ?')
+    .run(fingerprint, at.id, at.host, at.port).changes > 0;
 }
 
 export function deleteConnection(id: number): boolean {

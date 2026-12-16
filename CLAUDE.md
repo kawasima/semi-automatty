@@ -8,30 +8,34 @@ A web application for semi-automated command execution following runbooks.
 client/          Frontend (Vite + Vanilla TypeScript)
 server/          Backend (Express + WebSocket + node-pty + ssh2)
 shared/          Shared type definitions (types.ts, protocol.ts)
+e2e/             Playwright end-to-end tests
 scripts/         Utility scripts
 data/            SQLite DB files (gitignored)
 ```
 
-Monorepo layout. `client/` and `server/` each have their own `package.json`. `shared/` is referenced via TypeScript path aliases.
+npm workspaces: the root `package.json` lists `client` and `server`. There is one `package-lock.json` and one `.npmrc`, at the root. Install with `npm ci` at the root only. `shared/` is referenced via relative imports.
+
+## Runtime Contract
+
+- Node.js `^24.18.0 || ^26.3.0`, npm `>=11.16.0` (root `engines`; `.node-version` is 26). `.npmrc` sets `engine-strict` and `strict-allow-scripts`.
+- Install scripts run only for packages allowed in root `allowScripts` (npm ignores the field in workspaces). A new dependency with an install script makes `npm ci` fail until it is approved or denied.
+- `server/src/runtime-check.ts` loads better-sqlite3 and spawns a PTY; it runs after install and at server startup.
+- All paths, ports and the data directory come from `server/src/config.ts` (`PORT`, `HOST`, `SEMI_AUTOMATTY_DATA_DIR`, `SEMI_AUTOMATTY_CLIENT_DIST`). Do not build paths from `__dirname` elsewhere: it differs between `src/` (tsx) and `dist/server/src/` (tsc).
 
 ## Development Commands
 
 ```bash
+npm ci                # Install (root only)
 npm run dev           # Start server (:3000) + client (:5173) concurrently
 npm run build         # Build client then server
-npm run screenshots   # Capture screenshots with Playwright (requires npm run dev running)
+npm start             # Run the production build
+npm run typecheck     # Type-check everything
+npm test              # Unit + integration tests (real PTY, in-process SSH server)
+npm run test:e2e      # Build, then Playwright E2E against `npm start`
+npm run screenshots   # Capture README screenshots (starts its own server)
 ```
 
-Server only: `cd server && npm run dev`
-Client only: `cd client && npm run dev`
-
-## Tech Stack
-
-- **TypeScript** -- `strict: true`, ESM (`"type": "module"`), target ES2022
-- **Server**: Express 5, ws, node-pty, ssh2, better-sqlite3
-- **Client**: Vite, ghostty-web (terminal), @mediapipe/tasks-vision (hand gesture)
-- **DB**: SQLite (WAL mode), `data/semi-automatty.db`
-- **Protocol**: REST API (`/api/*`) + 2 WebSockets (`/ws/terminal`, `/ws/control`)
+Tests never use `data/`: unit/integration tests and E2E use temporary data directories.
 
 ## Coding Conventions
 
@@ -39,19 +43,27 @@ Client only: `cd client && npm run dev`
 - Frontend uses no framework (Vanilla TS + DOM API)
 - UI is built with `document.createElement` + `textContent` (XSS prevention)
 - DB access must always use prepared statements
-- Server binds to `127.0.0.1` by default (security)
+- Input from outside the process (request origin, REST bodies, WebSocket messages) is parsed in `server/src/input.ts` before use; handlers get typed values or an `InvalidInput`
+- The server has no user authentication, so it listens on loopback only: `loadConfig` refuses any other `HOST`
 
 ## Key Files
 
 | File | Role |
 | --------- | ------ |
-| `server/src/command-orchestrator.ts` | Command execution control (prompt detection, step execution) |
-| `server/src/ws-handler.ts` | WebSocket connection and session management |
+| `server/src/command-orchestrator.ts` | Run state machine: approval, execution, unresolved steps |
+| `server/src/prompt-detector.ts` | Prompt detection (quiet period, then the last line must match) |
+| `server/src/ws-handler.ts` | The `/ws/session` socket and session ownership (`none`/`connecting`/`open`) |
 | `server/src/local-shell.ts` | Local PTY shell |
 | `server/src/ssh-manager.ts` | SSH connection management |
 | `server/src/db.ts` | SQLite CRUD |
+| `server/src/input.ts` | Origin/Host check and parsers for REST bodies and WebSocket messages |
 | `client/src/main.ts` | Main UI, WebSocket communication, screen navigation |
-| `client/src/hand-gesture.ts` | MediaPipe hand gesture detection |
+| `client/src/hand-gesture.ts` | MediaPipe gesture recognition (thumbs-up) |
+| `client/src/gesture-observation.ts` | Recognizer output to approve / release / uncertain |
+| `client/src/approval-gate.ts` | When a recognized gesture becomes an approval |
+| `server/src/config.ts` | Paths, port and data directory |
+| `server/src/serve.ts` | Starts DB, HTTP and WebSocket (loaded after the runtime check) |
+| `server/src/runtime-check.ts` | Native module self-check |
 | `shared/types.ts` | Data type definitions |
 | `shared/protocol.ts` | WebSocket message type definitions |
 
@@ -60,12 +72,24 @@ Client only: `cd client && npm run dev`
 ```text
 # Comment (shown as section description in confirm bar)
 command (one command per line)
-***** (password input prompt)
+***** (the password the command above asks for)
 empty lines (ignored)
 ```
 
 ## Notes
 
 - `data/` may contain SSH private keys stored in plaintext. Gitignored but handle with care.
-- Single-session design (only one shell session at a time)
+- Single-session design (only one shell session at a time). One WebSocket (`/ws/session`) carries JSON control messages (text frames) and terminal data (binary frames). A session belongs to the socket that created it; a new connect replaces it (also while connecting) and closing that socket ends it
+- The client names the connection and command list by id; the server loads them. Saved private keys are never returned by the API
+- Requests whose Origin is not the server's own, or whose Host is not this machine, get 403 (cross-site WebSocket hijacking, DNS rebinding)
+- An SSH host key other than the trusted one (none on first use) is shown to the operator; the connection waits until it is trusted
+- Answers (confirm, skip, password, resolve) carry the step they answer; the server rejects any other. Keystrokes are ignored while a typed command awaits approval
+- Each command is typed on a cleared line (Ctrl+E, Ctrl+U: emacs-style line editing or a canonical-mode tty; vi mode is not supported). A command ends at the shell prompt; its exit status is not observed, so nothing claims success
+- `*****` is input to the command above it: the run asks for it when that command shows a password prompt, then keeps watching the same command. A skipped password sends nothing and does not advance
+- A decision is about what was observed when it was asked, and is withdrawn (`decision-withdrawn`) when the output shows that changed: a password request ends when the command prints anything else, and the password is sent only if the prompt is still the last output
+- A host key is trusted for the host and port it was seen at; if the connection was edited or deleted meanwhile, nothing is stored and the attempt ends
+- A decision takes answers only after it has been shown for 400 ms (client). This lowers the chance that a double click or quick second press answers the next one; it does not prove the operator read it
+- `server/src/index.ts` imports nothing that loads a native module; it runs the runtime check, then imports `serve.ts`
+- The page's CSP is `default-src 'self'` (plus Wasm and camera); E2E runs every page with other origins blocked and fails on any other CSP violation
+- MediaPipe Tasks posts usage metrics to Google unless the CSP blocks it
 - During development, Vite proxies API and WebSocket requests to server (:3000)

@@ -2,6 +2,18 @@
 <html lang="ja">
 <head>
   <meta charset="UTF-8">
+  <!--
+    The page loads and contacts nothing but its own server (default-src
+    'self'), so it works the same on a closed network. MediaPipe Tasks posts
+    usage metrics to odml.pa.googleapis.com every minute while a recognizer
+    exists; this blocks that too. The exceptions:
+    - connect-src data: ghostty-web loads its Wasm from a data URL.
+    - script-src 'wasm-unsafe-eval': compiling WebAssembly (ghostty-web, MediaPipe).
+    - img-src data: / media-src blob: mediastream: inline images, the camera.
+    E2E runs every page on a closed network and fails on any CSP violation
+    other than the metrics.
+  -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' data:; img-src 'self' data:; media-src 'self' blob: mediastream:">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>semi-automatty</title>
   <link rel="stylesheet" href="./src/styles/main.css">
@@ -56,6 +68,13 @@
         <div class="confirm-buttons">
           <button id="btn-confirm" type="button">OK (Enter)</button>
           <button id="btn-skip" type="button">Skip (S)</button>
+        </div>
+      </div>
+      <div id="unresolved-bar" class="hidden">
+        <div id="unresolved-message"></div>
+        <div class="confirm-buttons">
+          <button id="btn-mark-completed" type="button">Mark completed</button>
+          <button id="btn-mark-failed" type="button">Mark failed</button>
         </div>
       </div>
     </section>
@@ -148,15 +167,17 @@
 
   <!-- Password Dialog (shown when connecting with password auth) -->
   <dialog id="password-dialog">
-    <h2>Enter Password</h2>
-    <div class="form-group">
-      <label for="connect-password">Password</label>
-      <input type="password" id="connect-password" />
-    </div>
-    <div class="form-actions">
-      <button type="button" id="btn-cancel-password">Cancel</button>
-      <button type="button" id="btn-submit-password">Connect</button>
-    </div>
+    <form method="dialog">
+      <h2>Enter Password</h2>
+      <div class="form-group">
+        <label for="connect-password">Password</label>
+        <input type="password" id="connect-password" autocomplete="off" />
+      </div>
+      <div class="form-actions">
+        <button type="button" id="btn-cancel-password">Cancel</button>
+        <button type="submit" id="btn-submit-password" value="connect">Connect</button>
+      </div>
+    </form>
   </dialog>
 
   <!-- New Command List Dialog (name only) -->
