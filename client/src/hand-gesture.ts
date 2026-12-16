@@ -1,4 +1,6 @@
-import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+import { HandLandmarker, type WasmFileset } from '@mediapipe/tasks-vision';
+import wasmLoaderPath from '@mediapipe/tasks-vision/vision_wasm_internal.js?url';
+import wasmBinaryPath from '@mediapipe/tasks-vision/vision_wasm_internal.wasm?url';
 
 const DEBOUNCE_FRAMES = 5;
 const COOLDOWN_MS = 2000;
@@ -18,9 +20,9 @@ export class HandGestureDetector {
   async init(): Promise<void> {
     if (this.handLandmarker) return;
 
-    const vision = await FilesetResolver.forVisionTasks(
-      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm',
-    );
+    // Serve the Wasm bundled with the installed package so that the JS API
+    // and the Wasm runtime are always the same version.
+    const vision: WasmFileset = { wasmLoaderPath, wasmBinaryPath };
 
     this.handLandmarker = await HandLandmarker.createFromOptions(vision, {
       baseOptions: {
