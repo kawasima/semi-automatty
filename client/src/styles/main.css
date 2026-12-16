@@ -315,6 +315,16 @@ html, body {
   margin-right: 4px;
 }
 
+/* What was observed about how a step ended (not whether it succeeded). */
+.cmd-item .cmd-outcome {
+  margin-left: 8px;
+  color: var(--text-dim);
+  font-size: 10px;
+  font-weight: normal;
+  text-decoration: none;
+  display: inline-block;
+}
+
 /* Terminal Section */
 #terminal-section {
   flex: 1;

@@ -16,17 +16,17 @@ export type CommandStatus =
   | 'failed';
 
 /**
- * How a command's end was established: the prompt that was seen, or the
- * operator's word. A prompt only shows that input is expected again; the
- * command's exit status is not observed.
+ * How a command's end was established: the shell prompt returned, or the
+ * operator said so. Neither says whether it succeeded: the exit status is
+ * not observed.
  */
 export type CommandOutcome =
-  | { result: 'completed'; basis: PromptKind }
+  | { result: 'completed'; basis: 'shell-prompt' }
   | { result: 'completed' | 'failed'; basis: 'operator' };
 
 /**
- * What a command is expected to end with: the shell prompt, or, when the
- * next step is a password, the command asking for it.
+ * What a running command is expected to show next: the shell prompt, or,
+ * while one of its password lines is unanswered, a password prompt.
  */
 export type PromptKind = 'shell-prompt' | 'password-prompt';
 

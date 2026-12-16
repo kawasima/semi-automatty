@@ -3,12 +3,17 @@
 <head>
   <meta charset="UTF-8">
   <!--
-    The page talks to its own server only. MediaPipe Tasks posts usage
-    metrics to odml.pa.googleapis.com every minute while a recognizer
-    exists; this blocks that, and any other request to another origin.
-    data: is needed for ghostty-web, which loads its Wasm from a data URL.
+    The page loads and contacts nothing but its own server (default-src
+    'self'), so it works the same on a closed network. MediaPipe Tasks posts
+    usage metrics to odml.pa.googleapis.com every minute while a recognizer
+    exists; this blocks that too. The exceptions:
+    - connect-src data: ghostty-web loads its Wasm from a data URL.
+    - script-src 'wasm-unsafe-eval': compiling WebAssembly (ghostty-web, MediaPipe).
+    - img-src data: / media-src blob: mediastream: inline images, the camera.
+    E2E runs every page on a closed network and fails on any CSP violation
+    other than the metrics.
   -->
-  <meta http-equiv="Content-Security-Policy" content="connect-src 'self' data:">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' data:; img-src 'self' data:; media-src 'self' blob: mediastream:">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>semi-automatty</title>
   <link rel="stylesheet" href="./src/styles/main.css">

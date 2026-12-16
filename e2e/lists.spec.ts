@@ -1,5 +1,5 @@
-import { test, expect } from '@playwright/test';
-import { createList } from './support/app.js';
+import { expect } from '@playwright/test';
+import { test, createList } from './support/app.js';
 
 // A failed request is reported and leaves the page where it was; its error
 // body is never taken for data.

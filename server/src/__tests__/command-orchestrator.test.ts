@@ -218,17 +218,6 @@ describe('CommandOrchestrator', () => {
       expect(lastState().commands[0].status).toBe('skipped');
     });
 
-    it('asks for a password and sends it only for that step', () => {
-      const { orchestrator, shell, of } = started('*****');
-      const [prompt] = of('prompt-password');
-      orchestrator.confirm(prompt.step); // the command path cannot answer a password step
-      expect(shell.sent()).toEqual([]);
-      orchestrator.confirmPassword(prompt.step, 'secret');
-      expect(shell.sent()).toEqual(['secret']);
-      orchestrator.confirmPassword(prompt.step, 'secret');
-      expect(shell.sent()).toHaveLength(1);
-    });
-
     it('blocks terminal input only while a typed command awaits approval', () => {
       const { orchestrator, output, of } = setup();
       expect(orchestrator.acceptsTerminalInput()).toBe(true);
@@ -301,32 +290,90 @@ describe('CommandOrchestrator', () => {
     });
   });
 
-  describe('a command followed by a password step', () => {
+  describe('a password line is input to the command before it', () => {
     const LIST = 'sudo true\n# the sudo password\n*****\necho after';
+    const asked = (t: ReturnType<typeof started>) => {
+      t.orchestrator.confirm(t.of('prompt-confirm')[0].step);
+      t.output('[sudo] password for operator: ');
+      return t.of('prompt-password')[0];
+    };
 
-    it('ends when the command asks for the password, then sends it on approval', () => {
-      const { orchestrator, shell, output, of } = started(LIST);
-      orchestrator.confirm(of('prompt-confirm')[0].step);
-      output('[sudo] password for operator: ');
-      expect(of('command-complete')[0].outcome).toEqual({ result: 'completed', basis: 'password-prompt' });
-      const [prompt] = of('prompt-password');
-      expect(prompt.comments).toEqual(['the sudo password']);
+    it('asks when the running command shows a password prompt, then watches the same command', () => {
+      const t = started(LIST);
+      const prompt = asked(t);
+      expect(prompt).toMatchObject({ command: { lineNumber: 3 }, comments: ['the sudo password'] });
+      expect(t.of('command-complete')).toHaveLength(0);
+      expect(t.lastState().commands[0].status).toBe('executing');
+      expect(t.orchestrator.acceptsTerminalInput()).toBe(false);
 
-      orchestrator.confirmPassword(prompt.step, 'secret');
-      expect(shell.sent()).toEqual(['', 'secret']);
-      output('\r\n$ ');
-      expect(of('command-complete')[1].outcome.basis).toBe('shell-prompt');
-      expect(shell.typed().at(-1)).toBe('echo after');
+      t.orchestrator.confirm(prompt.step); // the command path cannot answer it
+      expect(t.shell.sent()).toEqual(['']);
+      t.orchestrator.confirmPassword(prompt.step, 'secret');
+      expect(t.shell.sent()).toEqual(['', 'secret']);
+      expect(t.of('command-complete')).toHaveLength(0);
+
+      t.output('\r\n$ ');
+      expect(t.of('command-complete')[0]).toMatchObject({ index: 0, outcome: { result: 'completed', basis: 'shell-prompt' } });
+      expect(t.lastState().commands.map((c) => c.status)).toEqual(['completed', 'pending', 'completed', 'confirming']);
+      expect(t.shell.typed().at(-1)).toBe('echo after');
     });
 
-    it('does not take the shell prompt for the password prompt', () => {
-      const { orchestrator, output, of } = started(LIST);
-      orchestrator.confirm(of('prompt-confirm')[0].step);
-      output('sudo: a password is required\r\n$ ');
-      expect(of('command-complete')).toHaveLength(0);
-      expect(of('prompt-password')).toHaveLength(0);
+    it('does not take the earlier password prompt for a second one', () => {
+      const t = started('su -c true\n*****\n*****');
+      t.orchestrator.confirmPassword(asked(t).step, 'one');
+      vi.advanceTimersByTime(QUIET_MS * 3);
+      expect(t.of('prompt-password')).toHaveLength(1);
+      t.output('\r\nSorry, try again.\r\nPassword: ');
+      t.orchestrator.confirmPassword(t.of('prompt-password')[1].step, 'two');
+      expect(t.shell.sent()).toEqual(['', 'one', 'two']);
+    });
+
+    it('skips the password lines of a command that ends without asking', () => {
+      const t = started(LIST);
+      t.orchestrator.confirm(t.of('prompt-confirm')[0].step);
+      t.output('\r\n$ ');
+      expect(t.of('prompt-password')).toHaveLength(0);
+      expect(t.lastState().commands[2].status).toBe('skipped');
+      expect(t.shell.sent()).toEqual(['']);
+      expect(t.shell.typed().at(-1)).toBe('echo after');
+    });
+
+    it('skipping the password sends nothing and keeps watching the command', () => {
+      const t = started(LIST);
+      t.orchestrator.skip(asked(t).step);
+      expect(t.shell.sent()).toEqual(['']);
+      expect(t.of('prompt-confirm')).toHaveLength(1);
+      expect(t.orchestrator.acceptsTerminalInput()).toBe(true);
+      vi.advanceTimersByTime(QUIET_MS * 3); // the old password prompt is still the last line
+      expect(t.of('command-complete')).toHaveLength(0);
+      t.output('typed by hand\r\n$ ');
+      expect(t.of('command-complete')[0].index).toBe(0);
+      expect(t.shell.typed().at(-1)).toBe('echo after');
+    });
+
+    it('skipping the command skips its password lines', () => {
+      const t = started(LIST);
+      t.orchestrator.skip(t.of('prompt-confirm')[0].step);
+      expect(t.lastState().commands.map((c) => c.status)).toEqual(['skipped', 'pending', 'skipped', 'confirming']);
+      expect(t.of('prompt-password')).toHaveLength(0);
+    });
+
+    it('asks the operator when neither prompt appears, and still asks for a late password prompt', () => {
+      const t = started(LIST);
+      t.orchestrator.confirm(t.of('prompt-confirm')[0].step);
       vi.advanceTimersByTime(TIMEOUT_MS);
-      expect(of('prompt-unresolved')[0]).toMatchObject({ index: 0, expecting: 'password-prompt' });
+      expect(t.of('prompt-unresolved')[0]).toMatchObject({ index: 0, expecting: 'password-prompt' });
+      t.output('Password: ');
+      expect(t.of('prompt-password')).toHaveLength(1);
+    });
+
+    it('refuses a password line with no command above it', () => {
+      const t = setup();
+      t.orchestrator.start('# first\n*****\necho x');
+      expect(t.orchestrator.currentPhase).toBe('failed');
+      expect(t.of('error')[0].message).toBe('Line 2: ***** must follow the command that asks for the password');
+      t.output('$ ');
+      expect(t.shell.typed()).toEqual([]);
     });
   });
 

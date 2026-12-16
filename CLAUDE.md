@@ -62,6 +62,7 @@ Tests never use `data/`: unit/integration tests and E2E use temporary data direc
 | `client/src/gesture-observation.ts` | Recognizer output to approve / release / uncertain |
 | `client/src/approval-gate.ts` | When a recognized gesture becomes an approval |
 | `server/src/config.ts` | Paths, port and data directory |
+| `server/src/serve.ts` | Starts DB, HTTP and WebSocket (loaded after the runtime check) |
 | `server/src/runtime-check.ts` | Native module self-check |
 | `shared/types.ts` | Data type definitions |
 | `shared/protocol.ts` | WebSocket message type definitions |
@@ -71,7 +72,7 @@ Tests never use `data/`: unit/integration tests and E2E use temporary data direc
 ```text
 # Comment (shown as section description in confirm bar)
 command (one command per line)
-***** (password input prompt)
+***** (the password the command above asks for)
 empty lines (ignored)
 ```
 
@@ -83,6 +84,10 @@ empty lines (ignored)
 - Requests whose Origin is not the server's own, or whose Host is not this machine, get 403 (cross-site WebSocket hijacking, DNS rebinding)
 - An SSH host key other than the trusted one (none on first use) is shown to the operator; the connection waits until it is trusted
 - Answers (confirm, skip, password, resolve) carry the step they answer; the server rejects any other. Keystrokes are ignored while a typed command awaits approval
-- Each command is typed on a cleared line (Ctrl+E, Ctrl+U). A command followed by `*****` ends at a password prompt, any other at the shell prompt
-- The page's CSP limits connections to its own origin: MediaPipe Tasks otherwise posts usage metrics to Google
+- Each command is typed on a cleared line (Ctrl+E, Ctrl+U: emacs-style line editing or a canonical-mode tty; vi mode is not supported). A command ends at the shell prompt; its exit status is not observed, so nothing claims success
+- `*****` is input to the command above it: the run asks for it when that command shows a password prompt, then keeps watching the same command. A skipped password sends nothing and does not advance
+- A decision takes answers only after it has been shown for 400 ms (client), so a double click or quick second press cannot answer the next one
+- `server/src/index.ts` imports nothing that loads a native module; it runs the runtime check, then imports `serve.ts`
+- The page's CSP is `default-src 'self'` (plus Wasm and camera); E2E runs every page with other origins blocked and fails on any other CSP violation
+- MediaPipe Tasks posts usage metrics to Google unless the CSP blocks it
 - During development, Vite proxies API and WebSocket requests to server (:3000)

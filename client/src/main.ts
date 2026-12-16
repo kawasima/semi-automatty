@@ -1,6 +1,6 @@
 import { init, Terminal, FitAddon } from 'ghostty-web';
 import type { ClientMessage, ServerMessage, StepId } from '../../shared/protocol.js';
-import type { SessionState, LogEntry, ParsedCommand, CommandList, CommandListSummary, ConnectionInput, SavedConnection, SavedConnectionSummary } from '../../shared/types.js';
+import type { CommandState, SessionState, LogEntry, ParsedCommand, CommandList, CommandListSummary, ConnectionInput, SavedConnection, SavedConnectionSummary } from '../../shared/types.js';
 import { TTS } from './tts.js';
 import { HandGestureDetector } from './hand-gesture.js';
 
@@ -253,17 +253,28 @@ function showScreen(screen: 'lists' | 'detail' | 'execution'): void {
 
 // --- Session ---
 
+/**
+ * How long a decision is on screen before it takes an answer. The next
+ * decision can appear within a fraction of a second of the last answer
+ * (Skip, or a command that returns at once), and a second click or key press
+ * meant for the previous one would otherwise answer one the operator has not
+ * read. Applies to every input: buttons, keys and gestures.
+ */
+const ANSWER_DELAY_MS = 400;
+
 /** A decision the server is waiting for. Every answer names its step. */
-type Pending =
+type Decision =
   | { kind: 'approval'; step: StepId; password: boolean }
   | { kind: 'unresolved'; step: StepId; index: number | null };
 
+type Pending = Decision & { answerableAt: number };
+
 /**
  * One connection to a shell: its socket (control messages as JSON, terminal
- * data as binary frames), the decision it waits for, and whether it has
- * ended. Callbacks of a session that is no longer current do nothing, and
- * ending a session clears everything that acted on it (decision bars,
- * gesture detection) in one place.
+ * data as binary frames), its phase, and the decision it waits for.
+ * Callbacks of a session that is no longer current do nothing, and ending a
+ * session clears everything that acted on it (decision bars, gesture
+ * detection, speech, a typed password) in one place.
  *
  * Each pending decision is answered at most once: the answer clears it
  * before it is sent, and carries the step it answers, so a late or repeated
@@ -274,8 +285,9 @@ type Pending =
  */
 class RunSession {
   private readonly ws: WebSocket;
+  /** connecting until the server reports `connected`; ended for good after that. */
+  phase: 'connecting' | 'running' | 'ended' = 'connecting';
   pending: Pending | null = null;
-  ended = false;
 
   constructor(connection: number | 'local', secret: string | undefined, private readonly listId: number) {
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -283,7 +295,7 @@ class RunSession {
     this.ws.binaryType = 'arraybuffer';
     this.ws.onopen = () => this.send({ type: 'connect', connection, secret });
     this.ws.onmessage = (event) => {
-      if (current !== this || this.ended) return;
+      if (current !== this || this.phase === 'ended') return;
       if (event.data instanceof ArrayBuffer) {
         terminal?.write(new Uint8Array(event.data));
       } else {
@@ -294,23 +306,21 @@ class RunSession {
   }
 
   send(msg: ClientMessage): void {
-    if (!this.ended && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+    if (this.phase !== 'ended' && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
 
   sendKeys(data: string): void {
-    // The server ignores keystrokes while a typed command awaits approval:
-    // what runs must be what was approved.
+    // The server ignores keystrokes while it waits for an approval or a
+    // password: what runs must be what was approved.
     if (this.pending?.kind === 'approval') return;
-    if (!this.ended && this.ws.readyState === WebSocket.OPEN) this.ws.send(new TextEncoder().encode(data));
+    if (this.phase !== 'ended' && this.ws.readyState === WebSocket.OPEN) this.ws.send(new TextEncoder().encode(data));
   }
 
   /** Approves the pending command, or submits the pending password. */
   approve(): void {
-    const p = this.pending;
-    if (p?.kind !== 'approval') return;
     const password = passwordField.value;
-    this.pending = null;
-    hideDecisionBars();
+    const p = this.answer('approval');
+    if (p?.kind !== 'approval') return;
     if (p.password) {
       this.send({ type: 'confirm-with-password', step: p.step, password });
     } else {
@@ -320,22 +330,23 @@ class RunSession {
   }
 
   skip(): void {
-    const p = this.pending;
-    if (p?.kind !== 'approval') return;
-    this.pending = null;
-    hideDecisionBars();
-    this.send({ type: 'skip', step: p.step });
+    const p = this.answer('approval');
+    if (p) this.send({ type: 'skip', step: p.step });
   }
 
   resolve(result: 'completed' | 'failed'): void {
-    const p = this.pending;
-    if (p?.kind !== 'unresolved') return;
-    this.pending = null;
-    hideDecisionBars();
-    this.send({ type: 'resolve', step: p.step, result });
+    const p = this.answer('unresolved');
+    if (p) this.send({ type: 'resolve', step: p.step, result });
   }
 
+  /** Stops the run, or the connection attempt if it is not connected yet. */
   abort(): void {
+    if (this.phase === 'connecting') {
+      this.send({ type: 'disconnect' });
+      this.end('Connection cancelled');
+      this.ws.close();
+      return;
+    }
     this.pending = null;
     hideDecisionBars();
     this.send({ type: 'abort' });
@@ -348,10 +359,28 @@ class RunSession {
     this.ws.close();
   }
 
+  /** Takes the pending decision of `kind` if it can be answered now. */
+  private answer(kind: Decision['kind']): Pending | null {
+    const p = this.pending;
+    if (p?.kind !== kind || performance.now() < p.answerableAt) return null;
+    this.pending = null;
+    hideDecisionBars();
+    return p;
+  }
+
+  /** Waits for the operator's answer to `decision`, from ANSWER_DELAY_MS on. */
+  private ask(decision: Decision): void {
+    const p: Pending = { ...decision, answerableAt: performance.now() + ANSWER_DELAY_MS };
+    this.pending = p;
+    setTimeout(() => {
+      if (this.pending === p) setDecisionButtonsEnabled(true);
+    }, ANSWER_DELAY_MS);
+  }
+
   /** The session is over, for whatever reason. Idempotent. */
   private end(reason: string | null): void {
-    if (this.ended) return;
-    this.ended = true;
+    if (this.phase === 'ended') return;
+    this.phase = 'ended';
     this.pending = null;
     if (current !== this) return;
     hideDecisionBars();
@@ -365,6 +394,7 @@ class RunSession {
   private handle(msg: ServerMessage): void {
     switch (msg.type) {
       case 'connected':
+        this.phase = 'running';
         this.send({ type: 'start', listId: this.listId });
         break;
 
@@ -373,7 +403,7 @@ class RunSession {
           ? `WARNING: the host key has changed.\n\nTrusted: ${msg.known}\nNow:     ${msg.fingerprint}\n\nThis can mean someone is intercepting the connection. Connect anyway and trust the new key?`
           : `First connection to this host.\n\nHost key: ${msg.fingerprint}\n\nTrust this key and connect?`;
         if (confirm(question)) this.send({ type: 'trust-host-key', fingerprint: msg.fingerprint });
-        else this.close();
+        else this.abort();
         break;
       }
 
@@ -397,14 +427,14 @@ class RunSession {
       case 'prompt-confirm':
       case 'prompt-password': {
         const password = msg.type === 'prompt-password';
-        this.pending = { kind: 'approval', step: msg.step, password };
+        this.ask({ kind: 'approval', step: msg.step, password });
         showConfirmBar(msg.command, msg.comments, password);
         if (!password) watchForGesture(this, msg.step);
         break;
       }
 
       case 'prompt-unresolved':
-        this.pending = { kind: 'unresolved', step: msg.step, index: msg.index };
+        this.ask({ kind: 'unresolved', step: msg.step, index: msg.index });
         showUnresolvedBar(msg);
         break;
 
@@ -419,7 +449,7 @@ class RunSession {
       case 'session-complete':
         this.pending = null;
         hideDecisionBars();
-        addLogEntry({ timestamp: new Date().toISOString(), level: 'info', message: '=== Migration completed ===' });
+        addLogEntry({ timestamp: new Date().toISOString(), level: 'info', message: '=== Run finished (exit statuses not checked) ===' });
         showFinishButton();
         break;
 
@@ -477,12 +507,34 @@ function renderState(state: SessionState): void {
           : cs.command.content,
     );
     div.appendChild(text);
+    const outcome = outcomeLabel(cs);
+    if (outcome) {
+      const label = document.createElement('span');
+      label.className = 'cmd-outcome';
+      label.textContent = outcome;
+      div.appendChild(label);
+    }
     commandListEl.appendChild(div);
 
     if (cs.status === 'confirming' || cs.status === 'executing') {
       div.scrollIntoView({ block: 'center', behavior: 'smooth' });
     }
   }
+}
+
+/**
+ * What is known about how a step ended: what was observed, never more. A
+ * returned prompt does not mean the command succeeded.
+ */
+function outcomeLabel({ command, status, outcome }: CommandState): string | null {
+  if (command.type === 'password') {
+    return status === 'completed' ? 'sent' : status === 'skipped' ? 'not sent' : null;
+  }
+  if (status === 'skipped') return 'skipped';
+  if (status === 'unresolved') return 'no prompt yet';
+  if (!outcome) return null;
+  if (outcome.basis === 'shell-prompt') return 'prompt returned';
+  return outcome.result === 'completed' ? 'marked completed' : 'marked failed';
 }
 
 function showConfirmBar(command: ParsedCommand, comments: string[], isPassword: boolean): void {
@@ -506,15 +558,11 @@ function showConfirmBar(command: ParsedCommand, comments: string[], isPassword: 
     passwordField.value = '';
     passwordField.focus();
     btnConfirm.textContent = 'Confirm (Enter)';
-    btnConfirm.disabled = false;
   } else {
     confirmCommand.textContent = `$ ${command.content}`;
     confirmPasswordInput.classList.add('hidden');
     btnConfirm.textContent = 'OK (Enter)';
-    btnConfirm.disabled = false;
   }
-
-  btnSkip.disabled = false;
 }
 
 /** The expected prompt did not appear in time: the operator decides what happened. */
@@ -543,9 +591,13 @@ function hideDecisionBars(): void {
   confirmBar.classList.add('hidden');
   unresolvedBar.classList.add('hidden');
   mascotBubble.classList.add('hidden');
-  btnConfirm.disabled = true;
-  btnSkip.disabled = true;
+  setDecisionButtonsEnabled(false);
   handDetector.stop();
+}
+
+/** The decision buttons take clicks only once the decision can be answered. */
+function setDecisionButtonsEnabled(enabled: boolean): void {
+  for (const button of [btnConfirm, btnSkip, btnMarkCompleted, btnMarkFailed]) button.disabled = !enabled;
 }
 
 function addLogEntry(entry: LogEntry): void {
@@ -960,7 +1012,7 @@ function setupEventListeners(): void {
 
   // Abort
   btnAbort.addEventListener('click', () => {
-    if (confirm('Abort migration?')) {
+    if (confirm('Abort the run?')) {
       current?.abort();
       showFinishButton();
     }

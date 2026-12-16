@@ -1,6 +1,6 @@
-import { test, expect } from '@playwright/test';
+import { expect } from '@playwright/test';
 import { startTestSshServer, type TestSshServer } from '../server/src/__tests__/support/test-ssh-server.js';
-import { createList, createSshConnection, runList, confirmCommand, commandItem, logList } from './support/app.js';
+import { test, createList, createSshConnection, runList, confirmBar, confirmCommand, commandItem, logList } from './support/app.js';
 
 // SSH through the UI: saved connection, password dialog, PTY, confirm, output.
 // The SSH server runs in the test process and the application connects to it.
@@ -62,15 +62,44 @@ test('connects once with the password entered after an earlier dialog was dismis
   expect(sshd.events.filter((e) => e.startsWith('auth:password'))).toEqual(['auth:password:ok']);
 });
 
-test('shows an error for a wrong password', async ({ page, request }) => {
+test('ends the session on a wrong password, and connects on the next try', async ({ page, request }) => {
   const connection = await createSshConnection(request, sshd);
-  const list = await createList(request, 'echo never');
+  const list = await createList(request, 'echo retried');
   await runList(page, list, connection);
 
   page.on('dialog', (dialog) => void dialog.accept());
   await page.fill('#connect-password', 'wrong');
   await page.click('#btn-submit-password');
-  await expect(logList(page)).toContainText('Connection failed: SSH: ');
+  await expect(logList(page)).toContainText('Session ended: Connection failed: SSH: ');
   expect(sshd.events).toContain('auth:password:rejected');
   expect(sshd.events).not.toContain('shell');
+
+  await page.click('#btn-finish');
+  await page.click('#btn-run');
+  await page.locator('.connection-info', { hasText: connection.name }).click();
+  await page.fill('#connect-password', sshd.password);
+  await page.click('#btn-submit-password');
+  await expect(confirmCommand(page)).toHaveText('$ echo retried');
+});
+
+test('Abort while connecting cancels the connection; the run never starts', async ({ page, request }) => {
+  const slow = await startTestSshServer({ authDelayMs: 1_500 });
+  try {
+    const connection = await createSshConnection(request, slow);
+    const list = await createList(request, 'echo never-$((1+1))');
+    page.on('dialog', (dialog) => void dialog.accept());
+    await runList(page, list, connection);
+    await page.fill('#connect-password', slow.password);
+    await page.click('#btn-submit-password');
+    await expect.poll(() => slow.events.some((e) => e.startsWith('auth:'))).toBe(false);
+    await page.click('#btn-abort');
+    await expect(logList(page)).toContainText('Session ended: Connection cancelled');
+    await expect(page.locator('#btn-finish')).toBeVisible();
+
+    await page.waitForTimeout(2_500); // past the authentication delay
+    expect(slow.events).not.toContain('shell');
+    await expect(confirmBar(page)).toBeHidden();
+  } finally {
+    await slow.close();
+  }
 });

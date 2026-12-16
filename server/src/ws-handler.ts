@@ -184,7 +184,9 @@ export function setupWebSocket(httpServer: Server, options: { host: string; prom
       if (slot === attempt) {
         slot = { kind: 'none' };
         console.error('[session] Connection failed:', message);
-        send(owner, { type: 'error', message: `Connection failed: ${message}` });
+        // The attempt is over: the owner's session ends here, as it would
+        // after a disconnect.
+        send(owner, { type: 'disconnected', reason: `Connection failed: ${message}` });
       } else {
         // Cancelled or superseded: whoever did that has already been told.
         console.log(`[session] Connection attempt discarded: ${message}`);

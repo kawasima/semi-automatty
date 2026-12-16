@@ -174,6 +174,8 @@ async function capture(): Promise<void> {
     await page.waitForSelector('#execution-screen:not(.hidden)');
     // Wait for the confirm bar to appear (shell prompt detected + first command typed)
     await page.waitForSelector('#confirm-bar:not(.hidden)', { timeout: 15000 });
+    // The buttons are enabled once the decision takes answers (ANSWER_DELAY_MS).
+    await page.waitForSelector('#btn-confirm:enabled');
     await screenshot('06-execution-screen');
 
     // Finish execution to clean up

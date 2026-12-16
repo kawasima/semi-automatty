@@ -123,15 +123,15 @@ describe('local shell session', () => {
     ['a directory', os.tmpdir()],
   ])('rejects a shell path that is %s', async (_what, shellPath) => {
     client.send({ type: 'connect', connection: saveConnection({ connectionType: 'local', shellPath }) });
-    const msg = await client.next('error');
-    expect(msg.message).toBe(`Connection failed: Shell is not an executable file: ${shellPath}`);
+    const msg = await client.next('disconnected');
+    expect(msg.reason).toBe(`Connection failed: Shell is not an executable file: ${shellPath}`);
     expect(client.types()).not.toContain('connected');
   });
 
   it('rejects a working directory that does not exist', async () => {
     client.send({ type: 'connect', connection: saveConnection({ connectionType: 'local', shellPath: '/bin/sh', workingDir: '/nonexistent/dir' }) });
-    const msg = await client.next('error');
-    expect(msg.message).toBe('Connection failed: Working directory does not exist: /nonexistent/dir');
+    const msg = await client.next('disconnected');
+    expect(msg.reason).toBe('Connection failed: Working directory does not exist: /nonexistent/dir');
   });
 
   it('does not let keys typed while a command ran become part of the next command', async () => {
@@ -157,16 +157,31 @@ describe('local shell session', () => {
     expect(client.loggedOutput()).not.toMatch(/rm: /);
   });
 
-  it('ends a command at its password prompt and sends the password step to it', async () => {
+  it('answers a password prompt of a running command and waits for that command to end', async () => {
     await openSession(local());
-    client.start(["printf 'Password: '; stty -echo; read pw; stty echo; echo; echo len-${#pw}", '*****'].join('\n'));
+    client.start(["printf 'Password: '; stty -echo; read pw; stty echo; echo; echo len-${#pw}", '*****', 'echo next'].join('\n'));
     client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
-    expect((await client.next('command-complete')).outcome.basis).toBe('password-prompt');
     const prompt = await client.next('prompt-password');
+    expect(client.types()).not.toContain('command-complete');
     client.send({ type: 'confirm-with-password', step: prompt.step, password: 'hunter2' });
-    expect((await client.next('command-complete')).outcome.basis).toBe('shell-prompt');
+    expect(await client.next('command-complete')).toMatchObject({ index: 0, outcome: { basis: 'shell-prompt' } });
     expect(client.loggedOutput()).toContain('len-7');
     expect(client.loggedOutput()).not.toContain('hunter2');
+    expect((await client.next('prompt-confirm')).command.content).toBe('echo next');
+  });
+
+  it('after a skipped password, waits for the command instead of typing the next one into it', async () => {
+    await openSession(local());
+    client.start(["printf 'Password: '; read pw; echo len-${#pw}", '*****', 'echo next'].join('\n'));
+    client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
+    client.send({ type: 'skip', step: (await client.next('prompt-password')).step });
+    await settle();
+    expect(client.types().filter((t) => t === 'prompt-confirm')).toHaveLength(1);
+    // The operator answers in the terminal instead.
+    client.type('abc\r');
+    expect((await client.next('command-complete')).index).toBe(0);
+    expect(client.loggedOutput()).toContain('len-3');
+    expect((await client.next('prompt-confirm')).command.content).toBe('echo next');
   });
 
   it('reports why the session ended when the shell exits', async () => {
@@ -245,8 +260,7 @@ describe('SSH session', () => {
         await client.next('disconnected');
 
         client.send({ type: 'connect', connection, secret: 'wrong' });
-        const err = await client.next('error');
-        expect(err.message).toMatch(/Connection failed/);
+        expect((await client.next('disconnected')).reason).toMatch(/Connection failed/);
       } finally {
         await keyed.close();
       }
@@ -271,8 +285,8 @@ describe('SSH session', () => {
 
   it('rejects a wrong password without opening a shell', async () => {
     client.send({ type: 'connect', connection: saved(), secret: 'wrong' });
-    const msg = await client.next('error');
-    expect(msg.message).toMatch(/Connection failed: SSH: /);
+    const msg = await client.next('disconnected');
+    expect(msg.reason).toMatch(/Connection failed: SSH: /);
     expect(sshd.events).toContain('auth:password:rejected');
     expect(sshd.events).not.toContain('shell');
   });
@@ -281,7 +295,7 @@ describe('SSH session', () => {
     const other = await startTestSshServer();
     try {
       client.send({ type: 'connect', connection: saved({ authMethod: 'privateKey', privateKey: other.clientPrivateKey }) });
-      await client.next('error');
+      await client.next('disconnected');
       expect(sshd.events).toContain('auth:publickey:rejected');
       expect(sshd.events).not.toContain('shell');
     } finally {
@@ -291,8 +305,7 @@ describe('SSH session', () => {
 
   it('rejects an invalid prompt pattern before connecting', async () => {
     client.send({ type: 'connect', connection: saved({ promptPattern: '(' }), secret: sshd.password });
-    const err = await client.next('error');
-    expect(err.message).toMatch(/^Connection failed: Invalid prompt pattern/);
+    expect((await client.next('disconnected')).reason).toMatch(/^Connection failed: Invalid prompt pattern/);
     await settle();
     expect(sshd.events).toEqual([]);
   });
@@ -550,7 +563,7 @@ describe('the boundary to the outside', () => {
 
   it('rejects a connection that does not exist', async () => {
     client.send({ type: 'connect', connection: 424242 });
-    expect((await client.next('error')).message).toBe('Connection failed: No such connection');
+    expect((await client.next('disconnected')).reason).toBe('Connection failed: No such connection');
   });
 
   it('rejects a list that does not exist', async () => {

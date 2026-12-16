@@ -1,5 +1,5 @@
-import { test, expect } from '@playwright/test';
-import { createList, createLocalConnection, runList, confirmCommand, confirmBar, commandItem, logList, recordTerminalInput } from './support/app.js';
+import { expect } from '@playwright/test';
+import { test, awaitingApproval, createList, createLocalConnection, runList, confirmCommand, confirmBar, commandItem, logList, recordTerminalInput } from './support/app.js';
 
 // Shell output is computed (e.g. $((40+2))), so finding "ok-42" in the log
 // proves the command ran, not merely that its text was typed.
@@ -10,17 +10,19 @@ test('OK approves a command and Skip skips one', async ({ page, request }) => {
   const list = await createList(request, COMMANDS);
   await runList(page, list, connection);
 
-  await expect(confirmCommand(page)).toHaveText('$ echo ok-$((40+2))');
+  await awaitingApproval(page, '$ echo ok-$((40+2))');
   await expect(page.locator('#confirm-comments')).toHaveText('step one');
   await page.click('#btn-confirm');
   await expect(commandItem(page, 'echo ok-')).toHaveClass(/status-completed/);
   await expect(logList(page)).toContainText('ok-42');
 
-  await expect(confirmCommand(page)).toHaveText('$ echo skipped-$((1+1))');
+  await awaitingApproval(page, '$ echo skipped-$((1+1))');
   await page.click('#btn-skip');
   await expect(commandItem(page, 'echo skipped-')).toHaveClass(/status-skipped/);
   await expect(page.locator('#btn-finish')).toBeVisible();
-  await expect(logList(page)).toContainText('=== Migration completed ===');
+  await expect(logList(page)).toContainText('=== Run finished (exit statuses not checked) ===');
+  await expect(commandItem(page, 'echo ok-').locator('.cmd-outcome')).toHaveText('prompt returned');
+  await expect(commandItem(page, 'echo skipped-').locator('.cmd-outcome')).toHaveText('skipped');
   await expect(logList(page)).not.toContainText('skipped-2');
 });
 
@@ -33,12 +35,12 @@ test('Enter approves a command and S skips one', async ({ page, request }) => {
   const list = await createList(request, COMMANDS);
   await runList(page, list, connection);
 
-  await expect(confirmCommand(page)).toHaveText('$ echo ok-$((40+2))');
+  await awaitingApproval(page, '$ echo ok-$((40+2))');
   await page.keyboard.press('Enter');
   await expect(commandItem(page, 'echo ok-')).toHaveClass(/status-completed/);
   await expect(logList(page)).toContainText('ok-42');
 
-  await expect(confirmCommand(page)).toHaveText('$ echo skipped-$((1+1))');
+  await awaitingApproval(page, '$ echo skipped-$((1+1))');
   await page.keyboard.press('s');
   await expect(commandItem(page, 'echo skipped-')).toHaveClass(/status-skipped/);
   await expect(page.locator('#btn-finish')).toBeVisible();
@@ -55,7 +57,7 @@ test('Abort stops before the command runs', async ({ page, request }) => {
   page.once('dialog', (dialog) => dialog.accept());
   await page.click('#btn-abort');
   await expect(page.locator('#btn-finish')).toBeVisible();
-  await expect(logList(page)).toContainText('Migration aborted by user');
+  await expect(logList(page)).toContainText('Run aborted by the operator');
   await expect(logList(page)).not.toContainText('ok-42');
 });
 
@@ -65,10 +67,10 @@ test('a held Enter approves one command, not the next', async ({ page, request }
   const list = await createList(request, ['echo first-$((1+1))', 'echo second-$((2+2))'].join('\n'));
   await runList(page, list, connection);
 
-  await expect(confirmCommand(page)).toHaveText('$ echo first-$((1+1))');
+  await awaitingApproval(page, '$ echo first-$((1+1))');
   await page.keyboard.down('Enter');
   await expect(commandItem(page, 'echo first-')).toHaveClass(/status-completed/);
-  await expect(confirmCommand(page)).toHaveText('$ echo second-$((2+2))');
+  await awaitingApproval(page, '$ echo second-$((2+2))');
 
   // Still held: further keydowns are auto-repeats of the same press.
   for (let i = 0; i < 5; i++) await page.keyboard.down('Enter');
@@ -90,12 +92,47 @@ test('a session that ends while a command awaits approval leaves nothing to appr
   const list = await createList(request, ['(sleep 1; kill -9 $$) &', 'echo orphan-$((3+3))'].join('\n'));
   await runList(page, list, connection);
 
-  await expect(confirmCommand(page)).toHaveText('$ (sleep 1; kill -9 $$) &');
+  await awaitingApproval(page, '$ (sleep 1; kill -9 $$) &');
   await page.keyboard.press('Enter');
-  await expect(confirmCommand(page)).toHaveText('$ echo orphan-$((3+3))');
+  await awaitingApproval(page, '$ echo orphan-$((3+3))');
   await expect(logList(page)).toContainText('Session ended: Shell exited by signal 9');
   await expect(confirmBar(page)).toBeHidden();
   await expect(page.locator('#btn-finish')).toBeVisible();
   await page.keyboard.press('Enter');
   await expect(logList(page)).not.toContainText('orphan-6');
+});
+
+test('a second press right after an approval does not approve the next command', async ({ page, request }) => {
+  const connection = await createLocalConnection(request);
+  const list = await createList(request, ['echo first-$((1+1))', 'echo second-$((2+2))'].join('\n'));
+  await runList(page, list, connection);
+
+  await awaitingApproval(page, '$ echo first-$((1+1))');
+  await page.keyboard.press('Enter');
+  // The next command appears within a fraction of a second; a quick second
+  // press (a double tap) was meant for the first one.
+  await expect(confirmCommand(page)).toHaveText('$ echo second-$((2+2))');
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(500);
+  await expect(commandItem(page, 'echo second-')).toHaveClass(/status-confirming/);
+
+  await awaitingApproval(page, '$ echo second-$((2+2))');
+  await page.keyboard.press('Enter');
+  await expect(commandItem(page, 'echo second-')).toHaveClass(/status-completed/);
+});
+
+test('a second click right after Skip does not skip the next command', async ({ page, request }) => {
+  const connection = await createLocalConnection(request);
+  const list = await createList(request, ['echo a', 'echo b', 'echo c'].join('\n'));
+  await runList(page, list, connection);
+
+  await awaitingApproval(page, '$ echo a');
+  await page.click('#btn-skip');
+  // Skip shows the next command at once; a second click meant for the first
+  // lands on it (force: as a person's click would, enabled or not).
+  await expect(confirmCommand(page)).toHaveText('$ echo b');
+  await page.click('#btn-skip', { force: true });
+  await page.waitForTimeout(500);
+  await expect(commandItem(page, 'echo b')).toHaveClass(/status-confirming/);
+  await expect(commandItem(page, 'echo a')).toHaveClass(/status-skipped/);
 });

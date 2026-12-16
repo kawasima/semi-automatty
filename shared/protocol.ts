@@ -49,6 +49,11 @@ export type ServerMessage =
    */
   | { type: 'prompt-host-key'; fingerprint: string; known: string | null }
   | { type: 'prompt-confirm'; step: StepId; command: ParsedCommand; comments: string[] }
+  /**
+   * The running command asked for a password; `command` is the password line
+   * (*****) that answers it. `skip` sends nothing and keeps watching the
+   * command, which may still wait for input.
+   */
   | { type: 'prompt-password'; step: StepId; command: ParsedCommand; comments: string[] }
   /**
    * The expected prompt was not seen within the timeout. `index` is the
@@ -61,4 +66,5 @@ export type ServerMessage =
   | { type: 'session-complete' }
   | { type: 'error'; message: string }
   | { type: 'connected' }
+  /** The session, or the attempt to open one, is over (including a failed connect). */
   | { type: 'disconnected'; reason: string };

@@ -1,6 +1,37 @@
 import os from 'os';
-import { test as base, expect, type APIRequestContext, type Locator, type Page } from '@playwright/test';
+import { test as playwrightTest, expect, type APIRequestContext, type BrowserContext, type Locator, type Page } from '@playwright/test';
 import { videoPath, type GestureVideo } from './fake-video.js';
+
+/**
+ * Runs the page as if this machine had no network beyond the app's server:
+ * every request to another origin is aborted. Returns what went wrong: such
+ * requests, and Content-Security-Policy violations other than MediaPipe's
+ * usage logging (which the CSP is there to block). A violation means the CSP
+ * blocks something the page needs.
+ */
+async function closedNetwork(context: BrowserContext, page: Page, baseURL: string): Promise<string[]> {
+  const own = new URL(baseURL).origin;
+  const problems: string[] = [];
+  await context.route((url) => url.protocol.startsWith('http') && url.origin !== own, (route) => {
+    problems.push(`request to another origin: ${route.request().url()}`);
+    return route.abort('internetdisconnected');
+  });
+  page.on('console', (msg) => {
+    if (/Content Security Policy/.test(msg.text()) && !/odml\.pa\.googleapis\.com/.test(msg.text())) {
+      problems.push(`CSP violation: ${msg.text()}`);
+    }
+  });
+  return problems;
+}
+
+/** Every E2E page runs on a closed network and must not trip the CSP. */
+export const test = playwrightTest.extend({
+  page: async ({ context, page, baseURL }, use) => {
+    const problems = await closedNetwork(context, page, baseURL!);
+    await use(page);
+    expect(problems, 'requests to other origins and CSP violations').toEqual([]);
+  },
+});
 
 let seq = 0;
 const unique = (prefix: string) => `${prefix}-${Date.now()}-${seq++}`;
@@ -54,6 +85,16 @@ export async function runList(page: Page, list: Named, connection: Named): Promi
 
 export const confirmBar = (page: Page): Locator => page.locator('#confirm-bar');
 export const confirmCommand = (page: Page): Locator => page.locator('#confirm-command');
+
+/**
+ * Waits until `command` awaits approval and can be answered: a decision
+ * takes answers only after it has been on screen briefly, which the enabled
+ * OK button shows.
+ */
+export async function awaitingApproval(page: Page, command: string): Promise<void> {
+  await expect(confirmCommand(page)).toHaveText(command);
+  await expect(page.locator('#btn-confirm')).toBeEnabled();
+}
 export const logList = (page: Page): Locator => page.locator('#log-list');
 export const commandItem = (page: Page, text: string): Locator =>
   page.locator('#command-list .cmd-item', { hasText: text });
@@ -96,25 +137,18 @@ export function fakeCamera(video: GestureVideo): string[] {
  * `cameraVideo`. The camera is chosen per browser launch, so each test gets
  * a fresh browser instead of the shared one.
  */
-export const cameraTest = base.extend<{ cameraVideo: GestureVideo; cameraPage: Page }>({
+export const cameraTest = test.extend<{ cameraVideo: GestureVideo; cameraPage: Page }>({
   cameraVideo: ['thumbCycle', { option: true }],
   cameraPage: async ({ playwright, cameraVideo, baseURL }, use, testInfo) => {
     const browser = await playwright.chromium.launch({ args: fakeCamera(cameraVideo) });
     try {
       const context = await browser.newContext({ baseURL });
       const page = await context.newPage();
-      // The app must not contact any other origin (MediaPipe has usage
-      // logging; the page's CSP blocks it). Record what the page tried.
-      const blocked: string[] = [];
-      page.on('console', (msg) => {
-        if (/Content Security Policy/.test(msg.text())) blocked.push(msg.text());
-      });
-      page.on('request', (req) => {
-        const url = new URL(req.url());
-        if (url.protocol.startsWith('http') && url.origin !== new URL(baseURL!).origin) blocked.push(req.url());
-      });
+      // Recognition must work from start to approval without any other
+      // origin (MediaPipe has usage logging; the page's CSP blocks it).
+      const problems = await closedNetwork(context, page, baseURL!);
       await use(page);
-      expect(blocked.filter((b) => !/Content Security Policy/.test(b)), 'requests to other origins').toEqual([]);
+      expect(problems, 'requests to other origins and CSP violations').toEqual([]);
       // Report what the recognizer saw, so a failure can be told apart:
       // no frames, slow frames, or frames classified differently.
       const record = await recordedGestures(page).catch(() => null);

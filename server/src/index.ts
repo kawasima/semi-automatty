@@ -1,8 +1,8 @@
-import http from 'http';
+// Startup, in an order that keeps the runtime check's diagnosis: nothing
+// imported here loads a native module. The application, which does
+// (better-sqlite3, node-pty), is imported only once the check has passed;
+// a static import would fail first, with the raw loader error.
 import { loadConfig } from './config.js';
-import { createApp } from './server.js';
-import { setupWebSocket } from './ws-handler.js';
-import { initDB } from './db.js';
 import { runRuntimeCheck, formatRuntimeCheckFailures } from './runtime-check.js';
 
 const config = loadConfig();
@@ -13,15 +13,5 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-initDB(config.dataDir);
-
-const app = createApp({ clientDistDir: config.clientDistDir, host: config.host });
-const httpServer = http.createServer(app);
-
-setupWebSocket(httpServer, { host: config.host });
-
-httpServer.listen(config.port, config.host, () => {
-  const address = httpServer.address();
-  const port = typeof address === 'object' && address ? address.port : config.port;
-  console.log(`semi-automatty server listening on http://${config.host}:${port}`);
-});
+const { serve } = await import('./serve.js');
+serve(config);
