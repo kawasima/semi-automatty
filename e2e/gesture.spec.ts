@@ -123,3 +123,17 @@ test.describe('a camera that was refused once', () => {
     await expect(logList(page)).toContainText('retry-42');
   });
 });
+
+test.describe('MediaPipe usage logging', () => {
+  test.use({ cameraVideo: 'thumbHeld' });
+
+  test('cannot reach another origin', async ({ cameraPage: page, request }) => {
+    await startOneCommand(page, request, 'echo csp');
+    await enableHand(page);
+    // The endpoint MediaPipe Tasks posts its metrics to.
+    const result = await page.evaluate(() =>
+      fetch('https://odml.pa.googleapis.com/v1/log', { method: 'POST' }).then(() => 'sent', (err) => `blocked: ${err}`),
+    );
+    expect(result).toMatch(/^blocked/);
+  });
+});

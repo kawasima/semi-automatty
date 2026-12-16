@@ -103,7 +103,18 @@ export const cameraTest = base.extend<{ cameraVideo: GestureVideo; cameraPage: P
     try {
       const context = await browser.newContext({ baseURL });
       const page = await context.newPage();
+      // The app must not contact any other origin (MediaPipe has usage
+      // logging; the page's CSP blocks it). Record what the page tried.
+      const blocked: string[] = [];
+      page.on('console', (msg) => {
+        if (/Content Security Policy/.test(msg.text())) blocked.push(msg.text());
+      });
+      page.on('request', (req) => {
+        const url = new URL(req.url());
+        if (url.protocol.startsWith('http') && url.origin !== new URL(baseURL!).origin) blocked.push(req.url());
+      });
       await use(page);
+      expect(blocked.filter((b) => !/Content Security Policy/.test(b)), 'requests to other origins').toEqual([]);
       // Report what the recognizer saw, so a failure can be told apart:
       // no frames, slow frames, or frames classified differently.
       const record = await recordedGestures(page).catch(() => null);

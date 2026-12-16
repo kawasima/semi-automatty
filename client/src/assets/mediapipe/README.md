@@ -10,3 +10,5 @@
 | License | Apache License 2.0 |
 
 To update it, download the new version, replace the file, update the SHA-256 above, and run `npm run test:e2e`: the gesture tests check that a thumbs-up approves a command and that other hand shapes do not.
+
+`LICENSE` is the Apache License 2.0 text that the model is distributed under, as shipped with `@mediapipe/tasks-vision`.
