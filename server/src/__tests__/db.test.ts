@@ -1,26 +1,20 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
-// db.ts initializes on import via initDB(), so we set up a temp data dir first
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const TEST_DATA_DIR = path.join(__dirname, '../../data-test');
-
-// Override data dir by setting env before import
-// Instead, we directly call initDB after ensuring the directory
-beforeAll(() => {
-  fs.mkdirSync(TEST_DATA_DIR, { recursive: true });
-});
+// Each run gets its own throwaway data directory; the database location is
+// passed to initDB explicitly so tests can never touch the real data/ DB.
+const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-db-test-'));
 
 afterAll(() => {
+  closeDB();
   fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
 });
 
-// Since db.ts uses a hardcoded path, we test through the module directly.
-// We import lazily after setup.
 import {
   initDB,
+  closeDB,
   getAllLists,
   getList,
   createList,
@@ -36,7 +30,7 @@ import {
 
 describe('db - command lists', () => {
   beforeAll(() => {
-    initDB();
+    initDB(TEST_DATA_DIR);
   });
 
   it('starts with no lists or has existing lists', () => {

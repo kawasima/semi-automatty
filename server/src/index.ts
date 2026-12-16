@@ -1,18 +1,27 @@
 import http from 'http';
+import { loadConfig } from './config.js';
 import { createApp } from './server.js';
 import { setupWebSocket } from './ws-handler.js';
 import { initDB } from './db.js';
+import { runRuntimeCheck, formatRuntimeCheckFailures } from './runtime-check.js';
 
-const PORT = parseInt(process.env.PORT ?? '3000', 10);
-const HOST = process.env.HOST ?? '127.0.0.1';
+const config = loadConfig();
 
-initDB();
+const failures = await runRuntimeCheck();
+if (failures.length > 0) {
+  console.error(formatRuntimeCheckFailures(failures));
+  process.exit(1);
+}
 
-const app = createApp();
+initDB(config.dataDir);
+
+const app = createApp({ clientDistDir: config.clientDistDir });
 const httpServer = http.createServer(app);
 
 setupWebSocket(httpServer);
 
-httpServer.listen(PORT, HOST, () => {
-  console.log(`semi-automatty server listening on http://${HOST}:${PORT}`);
+httpServer.listen(config.port, config.host, () => {
+  const address = httpServer.address();
+  const port = typeof address === 'object' && address ? address.port : config.port;
+  console.log(`semi-automatty server listening on http://${config.host}:${port}`);
 });

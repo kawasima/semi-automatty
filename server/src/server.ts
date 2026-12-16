@@ -1,17 +1,14 @@
 import express from 'express';
-import { fileURLToPath } from 'url';
 import path from 'path';
 import { getAllLists, getList, createList, updateList, deleteList, duplicateList, getAllConnections, getConnection, createConnection, updateConnection, deleteConnection } from './db.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-export function createApp(): express.Express {
+export function createApp(options: { clientDistDir: string }): express.Express {
   const app = express();
 
   app.use(express.json());
 
   // Serve static files from client dist in production
-  const clientDist = path.join(__dirname, '../../client/dist');
+  const clientDist = options.clientDistDir;
   app.use(express.static(clientDist));
 
   app.get('/api/health', (_req, res) => {

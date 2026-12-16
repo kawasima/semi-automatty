@@ -1,18 +1,14 @@
 import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
-import { fileURLToPath } from 'url';
 import type { CommandList, CommandListSummary, SavedConnection, SavedConnectionSummary } from '../../shared/types.js';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.join(__dirname, '../../data');
-const DB_PATH = path.join(DATA_DIR, 'semi-automatty.db');
 
 let db: Database.Database;
 
-export function initDB(): void {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  db = new Database(DB_PATH);
+export function initDB(dataDir: string): void {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const dbPath = path.join(dataDir, 'semi-automatty.db');
+  db = new Database(dbPath);
   db.pragma('journal_mode = WAL');
 
   db.exec(`
@@ -59,7 +55,11 @@ export function initDB(): void {
     db.exec("ALTER TABLE connections ADD COLUMN terminal_skin TEXT");
   }
 
-  console.log(`[db] Initialized at ${DB_PATH}`);
+  console.log(`[db] Initialized at ${dbPath}`);
+}
+
+export function closeDB(): void {
+  db?.close();
 }
 
 export function getAllLists(): CommandListSummary[] {
