@@ -11,6 +11,12 @@ export class CommandOrchestrator {
   private accumulatedComments: string[] = [];
   private phase: SessionPhase = 'connected';
   private promptDetectionBuffer = '';
+  /**
+   * Shell output received before start(). The shell usually prints its
+   * prompt while the client is still uploading commands; without this the
+   * prompt would be missed and start() would wait for the timeout.
+   */
+  private preStartOutput = '';
   private waitingForEnter = false;
   private waitingForCompletion = false;
   private waitingForInitialPrompt = false;
@@ -44,7 +50,8 @@ export class CommandOrchestrator {
     this.phase = 'running';
     this.logger.log('info', 'Migration execution started, waiting for shell prompt...');
     this.waitingForInitialPrompt = true;
-    this.promptDetectionBuffer = '';
+    this.promptDetectionBuffer = this.preStartOutput;
+    this.preStartOutput = '';
 
     // Fallback timeout: if prompt is not detected within completionTimeout, proceed anyway
     this.completionTimer = setTimeout(() => {
@@ -54,6 +61,9 @@ export class CommandOrchestrator {
         this.advanceToNext();
       }
     }, this.completionTimeout);
+
+    // The prompt may already be on screen.
+    this.checkForInitialPrompt();
   }
 
   confirm(): void {
@@ -127,6 +137,12 @@ export class CommandOrchestrator {
   }
 
   onShellData(data: string): void {
+    if (this.phase === 'connected' || this.phase === 'loaded') {
+      // Only the tail matters: prompt detection looks at the last line.
+      this.preStartOutput = (this.preStartOutput + data).slice(-4096);
+      return;
+    }
+
     if (this.waitingForInitialPrompt) {
       this.promptDetectionBuffer += data;
       this.checkForInitialPrompt();

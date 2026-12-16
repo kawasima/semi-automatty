@@ -67,6 +67,25 @@ describe('CommandOrchestrator', () => {
       expect(shell.typeCommand).toHaveBeenCalledWith('echo hello');
     });
 
+    it('uses a prompt that was printed before start', () => {
+      const { orchestrator, messages, shell } = createOrchestrator();
+      orchestrator.onShellData('Welcome\r\nuser@host:~$ ');
+      orchestrator.loadCommands('echo hello');
+      orchestrator.start();
+      expect(shell.typeCommand).toHaveBeenCalledWith('echo hello');
+      expect(messages.some((m) => m.type === 'prompt-confirm')).toBe(true);
+    });
+
+    it('does not mistake earlier output without a prompt for one', () => {
+      const { orchestrator, messages } = createOrchestrator();
+      orchestrator.onShellData('Last login: Mon Dec 14\r\n');
+      orchestrator.loadCommands('echo hello');
+      orchestrator.start();
+      expect(messages.some((m) => m.type === 'prompt-confirm')).toBe(false);
+      orchestrator.onShellData('user@host:~$ ');
+      expect(messages.some((m) => m.type === 'prompt-confirm')).toBe(true);
+    });
+
     it('advances on timeout if prompt not detected', () => {
       const { orchestrator, messages, shell } = createOrchestrator({ completionTimeout: 1000 });
       orchestrator.loadCommands('echo hello');
