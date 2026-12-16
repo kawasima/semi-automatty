@@ -26,5 +26,13 @@
     "@vitest/coverage-v8": "^4.0.18",
     "tsx": "^4.19.0",
     "vitest": "^4.0.18"
+  },
+  "allowScripts": {
+    "better-sqlite3": true,
+    "node-pty": true,
+    "ssh2": false,
+    "cpu-features": false,
+    "esbuild": false,
+    "fsevents": false
   }
 }
