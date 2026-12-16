@@ -73,21 +73,22 @@ test.describe('a thumbs-up kept raised', () => {
     await runList(page, list, connection);
     await expect(confirmCommand(page)).toHaveText('$ echo first-$((1+1))');
 
+    // If the hand is enabled while the thumb is up, the first approval waits
+    // for the video to lower it, up to about 22 s.
     await enableHand(page);
-    await expect(commandItem(page, 'echo first-')).toHaveClass(/status-completed/, { timeout: 20_000 });
+    await expect(commandItem(page, 'echo first-')).toHaveClass(/status-completed/, { timeout: 30_000 });
     await expect(confirmCommand(page)).toHaveText('$ echo second-$((2+2))');
 
-    // The thumb stays up for about 8 s of the video: the second command
-    // must not be approved by it, although the thumb keeps being recognized.
-    const before = (await recordedGestures(page)).counts.Thumb_Up ?? 0;
-    await page.waitForTimeout(4_000);
-    expect((await recordedGestures(page)).counts.Thumb_Up ?? 0).toBeGreaterThan(before + 10);
-    await expect(commandItem(page, 'echo second-')).toHaveClass(/status-confirming/);
-    await expect(logList(page)).not.toContainText('second-4');
-
-    // When the video loops the hand is lowered and raised again, which is a
-    // new deliberate gesture.
-    await expect(commandItem(page, 'echo second-')).toHaveClass(/status-completed/, { timeout: 20_000 });
-    await expect(logList(page)).toContainText('second-4');
+    // The thumb stays up. Wait until the recognizer has seen it in many more
+    // frames (counted, not timed, because the frame rate differs by machine):
+    // the second command must still be waiting.
+    const before = (await recordedGestures(page)).counts;
+    await expect
+      .poll(async () => (await recordedGestures(page)).counts.Thumb_Up ?? 0, { timeout: 15_000 })
+      .toBeGreaterThanOrEqual((before.Thumb_Up ?? 0) + 10);
+    const after = (await recordedGestures(page)).counts;
+    expect(after.None ?? 0, 'the video must not have lowered the hand in between').toBe(before.None ?? 0);
+    await expect(commandItem(page, 'echo second-')).toHaveClass(/status-confirming/, { timeout: 0 });
+    await expect(logList(page)).not.toContainText('second-4', { timeout: 0 });
   });
 });

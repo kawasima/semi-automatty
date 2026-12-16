@@ -28,8 +28,11 @@ export const GESTURE_VIDEOS = {
   thumbHeld: [['thumb_up', 0.1]],
   /** Every non-approving shape, each after a lowered hand. */
   otherShapes: [['none', 1], ['fist', 2], ['none', 1], ['victory', 2], ['none', 1], ['pointing_up', 2]],
-  /** One approval, then the thumb stays up for a long time. */
-  thumbLong: [['none', 1.5], ['thumb_up', 8]],
+  /**
+   * One approval, then the thumb stays up. The thumb segment is long enough
+   * that, after the approval, many frames are recognized before the loop.
+   */
+  thumbLong: [['none', 1.5], ['thumb_up', 20]],
 } satisfies Record<string, Segment[]>;
 
 export type GestureVideo = keyof typeof GESTURE_VIDEOS;
