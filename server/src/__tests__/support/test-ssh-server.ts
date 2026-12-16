@@ -57,6 +57,8 @@ export async function startTestSshServer(
      * (dash on Linux). The shell then runs with an empty PS1.
      */
     greeting?: string;
+    /** Delays every authentication answer, to keep a client mid-connect. */
+    authDelayMs?: number;
   } = {},
 ): Promise<TestSshServer> {
   const username = options.username ?? 'tester';
@@ -78,6 +80,10 @@ export async function startTestSshServer(
     (client as unknown as { setNoDelay(noDelay: boolean): void }).setNoDelay(true);
     client.on('close', () => clients.delete(client));
     client.on('authentication', (ctx: AuthContext) => {
+      if (options.authDelayMs) setTimeout(() => authenticate(ctx), options.authDelayMs);
+      else authenticate(ctx);
+    });
+    const authenticate = (ctx: AuthContext) => {
       if (!safeEqual(ctx.username, username)) {
         events.push(`auth:${ctx.method}:rejected`);
         return ctx.reject();
@@ -109,7 +115,7 @@ export async function startTestSshServer(
         return ctx.accept();
       }
       return ctx.reject(['password', 'publickey']);
-    });
+    };
 
     client.on('ready', () => {
       client.on('session', (acceptSession) => {

@@ -42,31 +42,42 @@ function opened(ws: WebSocket): Promise<void> {
 }
 
 /**
- * A control-channel client that records every server message, so a test can
- * wait for the next message of a given type and also inspect the full history.
+ * A browser stand-in on the session socket. It records every server message,
+ * so a test can wait for the next message of a given type and also inspect
+ * the full history, and it collects the terminal output (binary frames).
  */
-export class ControlClient {
+export class SessionClient {
   readonly messages: ServerMessage[] = [];
+  output = '';
   private cursor = 0;
   private waiters: Array<() => void> = [];
 
   private constructor(private ws: WebSocket) {
-    ws.on('message', (raw) => {
+    ws.on('message', (raw: Buffer, isBinary: boolean) => {
+      if (isBinary) {
+        this.output += raw.toString('utf-8');
+        return;
+      }
       this.messages.push(JSON.parse(raw.toString()) as ServerMessage);
       for (const w of this.waiters.splice(0)) w();
     });
   }
 
-  static async connect(wsUrl: string): Promise<ControlClient> {
+  static async connect(wsUrl: string): Promise<SessionClient> {
     // Listen before the socket opens: a frame can arrive in the same chunk
     // as the handshake response and would be lost otherwise.
-    const client = new ControlClient(new WebSocket(`${wsUrl}/ws/control`));
+    const client = new SessionClient(new WebSocket(`${wsUrl}/ws/session`));
     await opened(client.ws);
     return client;
   }
 
   send(msg: ClientMessage): void {
     this.ws.send(JSON.stringify(msg));
+  }
+
+  /** Keystrokes, as the browser's terminal sends them. */
+  type(data: string): void {
+    this.ws.send(Buffer.from(data, 'utf-8'), { binary: true });
   }
 
   /**
@@ -103,6 +114,11 @@ export class ControlClient {
     }
   }
 
+  /** Message types received so far. */
+  types(): string[] {
+    return this.messages.map((m) => m.type);
+  }
+
   /** All terminal output the server logged so far, joined. */
   loggedOutput(): string {
     return this.messages
@@ -111,33 +127,11 @@ export class ControlClient {
       .join('');
   }
 
-  close(): void {
-    this.ws.close();
-  }
-}
-
-/** The terminal channel: raw shell output in, keystrokes out. */
-export class TerminalClient {
-  output = '';
-
-  private constructor(private ws: WebSocket) {
-    ws.on('message', (data: Buffer) => {
-      this.output += data.toString('utf-8');
+  close(): Promise<void> {
+    return new Promise((resolve) => {
+      if (this.ws.readyState === WebSocket.CLOSED) return resolve();
+      this.ws.once('close', () => resolve());
+      this.ws.close();
     });
-  }
-
-  static async connect(wsUrl: string): Promise<TerminalClient> {
-    // The server sends buffered output right after the handshake.
-    const client = new TerminalClient(new WebSocket(`${wsUrl}/ws/terminal`));
-    await opened(client.ws);
-    return client;
-  }
-
-  type(data: string): void {
-    this.ws.send(data);
-  }
-
-  close(): void {
-    this.ws.close();
   }
 }

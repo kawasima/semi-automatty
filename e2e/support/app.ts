@@ -58,6 +58,21 @@ export const logList = (page: Page): Locator => page.locator('#log-list');
 export const commandItem = (page: Page, text: string): Locator =>
   page.locator('#command-list .cmd-item', { hasText: text });
 
+/**
+ * Records keystrokes the page sends to the shell (binary frames on the
+ * session socket). Call before the page connects.
+ */
+export function recordTerminalInput(page: Page): string[] {
+  const input: string[] = [];
+  page.on('websocket', (ws) => {
+    if (!new URL(ws.url()).pathname.endsWith('/ws/session')) return;
+    ws.on('framesent', (frame) => {
+      if (typeof frame.payload !== 'string') input.push(frame.payload.toString('utf-8'));
+    });
+  });
+  return input;
+}
+
 /** Turns on hand gesture approval (recording what it recognizes) and waits until the recognizer runs. */
 export async function enableHand(page: Page): Promise<void> {
   await recordGestures(page);

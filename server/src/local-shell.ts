@@ -18,11 +18,15 @@ export class LocalShell implements ShellProvider {
     // Validate before spawning: depending on the node-pty version a missing
     // executable either throws or yields a process that exits at once, and
     // the latter would look like a session that silently disconnects.
+    // X_OK alone also accepts a directory (searchable means "executable").
+    let executable = false;
     try {
       fs.accessSync(shellPath, fs.constants.X_OK);
+      executable = fs.statSync(shellPath).isFile();
     } catch {
-      throw new Error(`Shell is not an executable file: ${shellPath}`);
+      executable = false;
     }
+    if (!executable) throw new Error(`Shell is not an executable file: ${shellPath}`);
     if (!fs.statSync(workDir, { throwIfNoEntry: false })?.isDirectory()) {
       throw new Error(`Working directory does not exist: ${workDir}`);
     }

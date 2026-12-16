@@ -11,8 +11,7 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
-      '/ws/terminal': { target: serverOrigin, ws: true },
-      '/ws/control': { target: serverOrigin, ws: true },
+      '/ws/session': { target: serverOrigin, ws: true },
       '/api': { target: serverOrigin },
     },
   },

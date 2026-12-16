@@ -30,22 +30,34 @@ export type CommandStatus =
   | 'pending'
   | 'confirming'
   | 'executing'
+  /** Running, but its end was not observed within the timeout. */
+  | 'unresolved'
   | 'completed'
   | 'skipped'
   | 'failed';
 
+/**
+ * How a command's end was established. Prompt detection only shows that the
+ * shell accepts input again; the command's exit status is not observed.
+ */
+export type CommandOutcome =
+  | { result: 'completed'; basis: 'prompt-returned' }
+  | { result: 'completed' | 'failed'; basis: 'operator' };
+
 export interface CommandState {
   command: ParsedCommand;
   status: CommandStatus;
+  outcome?: CommandOutcome;
 }
 
 export type SessionPhase =
-  | 'disconnected'
-  | 'connecting'
-  | 'connected'
-  | 'loaded'
+  /** Connected; the run has not started. */
+  | 'ready'
   | 'running'
+  /** Every command was handled. */
   | 'completed'
+  /** The operator marked a command as failed; nothing after it runs. */
+  | 'failed'
   | 'aborted';
 
 export interface SessionState {

@@ -1,6 +1,14 @@
 import { Client as SSHClient, type ClientChannel } from 'ssh2';
-import type { SSHConnectionConfig } from '../../shared/types.js';
+import type { ConnectionConfig } from '../../shared/types.js';
 import type { ShellProvider } from './shell-provider.js';
+
+/**
+ * Keepalive for sessions that sit idle while the operator reads a command:
+ * without it a NAT or firewall can drop the connection silently, and the
+ * next keystroke is lost. A dead peer is detected after about one minute.
+ */
+const KEEPALIVE_INTERVAL_MS = 15_000;
+const KEEPALIVE_COUNT_MAX = 4;
 
 export class SSHManager implements ShellProvider {
   private client: SSHClient;
@@ -14,10 +22,26 @@ export class SSHManager implements ShellProvider {
     this.client = new SSHClient();
   }
 
-  async connect(config: SSHConnectionConfig, cols = 80, rows = 24): Promise<void> {
+  /**
+   * Resolves once an interactive shell is open. Rejects if authentication or
+   * the connection fails, if the connection closes first, or when `signal`
+   * aborts; in every rejected case the connection is closed.
+   */
+  async connect(config: ConnectionConfig, cols = 80, rows = 24, signal?: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
       let settled = false;
       let exitReason = 'SSH channel closed';
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        this.client.end();
+        reject(err);
+      };
+      const onAbort = () => fail(new Error('Connection cancelled'));
+      if (signal?.aborted) return onAbort();
+      signal?.addEventListener('abort', onAbort, { once: true });
 
       // An interactive session sends small packets (typed commands, single
       // keystrokes). With Nagle's algorithm each one may wait for the ACK of
@@ -29,9 +53,11 @@ export class SSHManager implements ShellProvider {
         this.client.shell(
           { term: 'xterm-256color', cols, rows },
           (err, stream) => {
-            if (err) {
-              settled = true;
-              return reject(err);
+            if (err) return fail(err);
+            if (settled) {
+              // Cancelled while the channel was opening.
+              stream.close();
+              return;
             }
             this.shell = stream;
             stream.on('data', (data: Buffer) => this.onData(data));
@@ -44,26 +70,28 @@ export class SSHManager implements ShellProvider {
             });
             stream.stderr.on('data', (data: Buffer) => this.onData(data));
             settled = true;
+            signal?.removeEventListener('abort', onAbort);
             resolve();
           },
         );
       });
 
       this.client.on('error', (err: Error & { level?: string }) => {
-        const detail = err.message || err.level || String(err);
-        const enriched = new Error(`SSH: ${detail}`);
-        if (!settled) {
-          settled = true;
-          reject(enriched);
-        } else {
-          this.onError(enriched);
-        }
+        const enriched = new Error(`SSH: ${err.message || err.level || String(err)}`);
+        if (!settled) fail(enriched);
+        else this.onError(enriched);
       });
+
+      // The server can close the connection without an error, e.g. after
+      // too many authentication attempts.
+      this.client.on('close', () => fail(new Error('SSH: connection closed before a shell was opened')));
 
       const connectConfig: Record<string, unknown> = {
         host: config.host,
         port: config.port,
         username: config.username,
+        keepaliveInterval: KEEPALIVE_INTERVAL_MS,
+        keepaliveCountMax: KEEPALIVE_COUNT_MAX,
       };
 
       if (config.authMethod === 'password') {
@@ -76,7 +104,12 @@ export class SSHManager implements ShellProvider {
       }
 
       console.log(`[ssh] Connecting to ${config.host}:${config.port} as ${config.username} (auth: ${config.authMethod})`);
-      this.client.connect(connectConfig);
+      try {
+        this.client.connect(connectConfig);
+      } catch (err) {
+        // ssh2 throws synchronously for an unparseable key.
+        fail(err as Error);
+      }
     });
   }
 

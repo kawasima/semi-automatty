@@ -92,3 +92,34 @@ test.describe('a thumbs-up kept raised', () => {
     await expect(logList(page)).not.toContainText('second-4', { timeout: 0 });
   });
 });
+
+test.describe('a camera that was refused once', () => {
+  test.use({ cameraVideo: 'thumbCycle' });
+
+  test('can be enabled again and then approves', async ({ cameraPage: page, request }) => {
+    // The first getUserMedia call is refused, as when the user denies the
+    // permission prompt; later calls reach the fake camera.
+    await page.addInitScript(() => {
+      const original = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      let refused = false;
+      navigator.mediaDevices.getUserMedia = (constraints) => {
+        if (!refused) {
+          refused = true;
+          return Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));
+        }
+        return original(constraints);
+      };
+    });
+    await startOneCommand(page, request, 'echo retry-$((6*7))');
+
+    const toggle = page.locator('#btn-hand-toggle');
+    await toggle.click();
+    await expect(logList(page)).toContainText('Hand gestures unavailable: Permission denied');
+    await expect(toggle).toHaveCSS('opacity', '0.4');
+    await expect(toggle).toBeEnabled();
+
+    await enableHand(page);
+    await expect(commandItem(page, 'echo retry-')).toHaveClass(/status-completed/, { timeout: 20_000 });
+    await expect(logList(page)).toContainText('retry-42');
+  });
+});

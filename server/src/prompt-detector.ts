@@ -1,0 +1,90 @@
+// Decides whether the shell is waiting for input, from its output.
+//
+// The answer is only as good as text matching can be: a prompt is a line the
+// shell prints, and a command can print the same text. Two rules keep the
+// guess tied to the current state of the shell:
+//
+// - Only the end of the output counts. A prompt printed earlier says nothing
+//   about now; the last non-empty line must be the prompt.
+// - Nothing is decided while output is still arriving. The check runs once the
+//   output has been quiet for `quietMs`, so a line that merely looks like a
+//   prompt in the middle of a burst is not taken for one.
+//
+// The same detector serves the first prompt after connecting and the prompt
+// that ends each command.
+
+const DEFAULT_PATTERN = /[$#>%]\s*$/;
+const DEFAULT_QUIET_MS = 100;
+/** Enough for the last lines of output; earlier output is irrelevant. */
+const TAIL_LIMIT = 4096;
+
+export class PromptDetector {
+  private readonly pattern: RegExp;
+  private tail = '';
+  private quietTimer: ReturnType<typeof setTimeout> | null = null;
+  private quiet = true;
+  /** Called each time output goes quiet. */
+  onQuiet: (() => void) | null = null;
+
+  /** Throws for an invalid pattern, before any resource is acquired. */
+  constructor(pattern?: string, private readonly quietMs = DEFAULT_QUIET_MS) {
+    try {
+      this.pattern = pattern ? new RegExp(pattern) : DEFAULT_PATTERN;
+    } catch (err) {
+      throw new Error(`Invalid prompt pattern ${JSON.stringify(pattern)}: ${(err as Error).message}`);
+    }
+  }
+
+  push(data: string): void {
+    this.tail = (this.tail + data).slice(-TAIL_LIMIT);
+    this.quiet = false;
+    if (this.quietTimer) clearTimeout(this.quietTimer);
+    this.quietTimer = setTimeout(() => {
+      this.quietTimer = null;
+      this.quiet = true;
+      this.onQuiet?.();
+    }, this.quietMs);
+  }
+
+  /** Forgets the output so far: only what the shell prints next counts. */
+  reset(): void {
+    this.tail = '';
+  }
+
+  /** True when output is quiet and ends with a prompt. */
+  atPrompt(): boolean {
+    return this.quiet && endsWithPrompt(stripAnsi(this.tail), this.pattern);
+  }
+
+  dispose(): void {
+    if (this.quietTimer) clearTimeout(this.quietTimer);
+    this.quietTimer = null;
+    this.onQuiet = null;
+  }
+}
+
+/**
+ * Whether the last non-empty line matches the prompt pattern. A line can
+ * consist of several \r-separated segments: shells like fish draw a
+ * right-prompt or status marker over the same line, so any segment of that
+ * last line may be the prompt.
+ */
+export function endsWithPrompt(text: string, pattern: RegExp): boolean {
+  const lines = text.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const segments = lines[i].split('\r').map((s) => s.trim()).filter((s) => s.length > 0);
+    if (segments.length === 0) continue;
+    return segments.some((s) => pattern.test(s));
+  }
+  return false;
+}
+
+export function stripAnsi(s: string): string {
+  return s
+    // CSI sequences: \x1b[ optionally ? > = then digits/semicolons, final letter
+    .replace(/\x1b\[[?>=]?[0-9;]*[a-zA-Z]/g, '')
+    // OSC sequences: \x1b] ... terminated by BEL or ST (content may include ; etc.)
+    .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, '')
+    // Two-character escapes: \x1b followed by a single non-[ non-] char
+    .replace(/\x1b[^[\]]/g, '');
+}
