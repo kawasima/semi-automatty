@@ -1,10 +1,34 @@
-import { chromium } from 'playwright';
+import { chromium } from '@playwright/test';
+import { spawn, type ChildProcess } from 'child_process';
 import { mkdirSync } from 'fs';
 import { resolve } from 'path';
 
-const BASE_URL = process.env.BASE_URL ?? 'http://localhost:5173';
-const API_URL = process.env.API_URL ?? 'http://localhost:5173';
+// Captures the README screenshots against the production build, served by
+// its own server with a throwaway data directory (the same launcher as the
+// E2E tests), so seeding never touches the developer's database.
+// Run `npm run build` first.
+const PORT = Number(process.env.SCREENSHOT_PORT ?? 4320);
+const BASE_URL = `http://127.0.0.1:${PORT}`;
+const API_URL = BASE_URL;
 const OUT_DIR = resolve(import.meta.dirname, '../docs/screenshots');
+
+async function startServer(): Promise<ChildProcess> {
+  const server = spawn('node', [resolve(import.meta.dirname, '../e2e/support/start-server.mjs')], {
+    env: { ...process.env, PORT: String(PORT) },
+    stdio: 'inherit',
+  });
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    try {
+      if ((await fetch(`${BASE_URL}/api/health`)).ok) return server;
+    } catch {
+      // not listening yet
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  server.kill('SIGTERM');
+  throw new Error(`server did not start on ${BASE_URL}`);
+}
 
 interface CommandList {
   id: number;
@@ -30,6 +54,15 @@ async function api<T>(method: string, path: string, body?: unknown): Promise<T> 
 
 async function main(): Promise<void> {
   mkdirSync(OUT_DIR, { recursive: true });
+  const server = await startServer();
+  try {
+    await capture();
+  } finally {
+    server.kill('SIGTERM');
+  }
+}
+
+async function capture(): Promise<void> {
 
   // --- Seed test data ---
   const list1 = await api<CommandList>('POST', '/api/command-lists', {
@@ -154,13 +187,7 @@ async function main(): Promise<void> {
 
     console.log('\nAll screenshots captured in docs/screenshots/');
   } finally {
-    // --- Cleanup test data ---
-    await api('DELETE', `/api/command-lists/${list1.id}`);
-    await api('DELETE', `/api/command-lists/${list2.id}`);
-    await api('DELETE', `/api/connections/${conn.id}`);
-    await api('DELETE', `/api/connections/${localConn.id}`);
-    console.log('Test data cleaned up');
-
+    // The seeded data lives in the server's temporary data directory.
     await browser.close();
   }
 }

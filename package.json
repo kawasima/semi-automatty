@@ -17,12 +17,14 @@
     "dev": "concurrently -n server,client \"npm run dev -w server\" \"npm run dev -w client\"",
     "build": "npm run build -w client && npm run build -w server",
     "start": "npm start -w server",
+    "typecheck": "tsc -p tsconfig.json && npm run typecheck --workspaces",
     "test": "npm test --workspaces --if-present",
-    "test:e2e": "playwright test",
-    "screenshots": "tsx scripts/capture-screenshots.ts"
+    "test:e2e": "npm run build && playwright test",
+    "screenshots": "npm run build && tsx scripts/capture-screenshots.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.0",
+    "@types/node": "^24.19.5",
     "concurrently": "^10.1.0",
     "tsx": "^4.23.16",
     "typescript": "^7.0.2"
