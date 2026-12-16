@@ -47,7 +47,17 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 export async function startTestSshServer(
-  options: { username?: string; password?: string; authorizedKey?: string } = {},
+  options: {
+    username?: string;
+    password?: string;
+    authorizedKey?: string;
+    /**
+     * Written the moment the shell channel opens, before the shell itself
+     * prints anything, like an SSH banner or a shell that prompts at once
+     * (dash on Linux). The shell then runs with an empty PS1.
+     */
+    greeting?: string;
+  } = {},
 ): Promise<TestSshServer> {
   const username = options.username ?? 'tester';
   const password = options.password ?? 'correct-horse';
@@ -118,12 +128,13 @@ export async function startTestSshServer(
         session.on('shell', (accept) => {
           const stream = accept();
           events.push('shell');
+          if (options.greeting !== undefined) stream.write(options.greeting);
           term = pty.spawn('/bin/sh', [], {
             name: ptyInfo?.term ?? 'xterm',
             cols: ptyInfo?.cols ?? 80,
             rows: ptyInfo?.rows ?? 24,
             cwd: os.tmpdir(),
-            env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: os.tmpdir(), PS1: '$ ', TERM: ptyInfo?.term ?? 'xterm' },
+            env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: os.tmpdir(), PS1: options.greeting !== undefined ? '' : '$ ', TERM: ptyInfo?.term ?? 'xterm' },
           });
           terms.add(term);
           const t = term;

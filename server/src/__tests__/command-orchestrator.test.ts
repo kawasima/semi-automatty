@@ -86,6 +86,18 @@ describe('CommandOrchestrator', () => {
       expect(messages.some((m) => m.type === 'prompt-confirm')).toBe(true);
     });
 
+    it('advances only once when the prompt arrives after start', () => {
+      const { orchestrator, messages, shell } = createOrchestrator();
+      orchestrator.loadCommands('# step\necho hello');
+      orchestrator.start();
+      orchestrator.onShellData('$ ');
+      vi.advanceTimersByTime(500);
+      expect(shell.typeCommand).toHaveBeenCalledTimes(1);
+      const prompts = messages.filter((m) => m.type === 'prompt-confirm');
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toMatchObject({ comments: ['step'] });
+    });
+
     it('advances on timeout if prompt not detected', () => {
       const { orchestrator, messages, shell } = createOrchestrator({ completionTimeout: 1000 });
       orchestrator.loadCommands('echo hello');

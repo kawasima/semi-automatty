@@ -34,6 +34,13 @@ export async function startApp(): Promise<AppHarness> {
   };
 }
 
+function opened(ws: WebSocket): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    ws.once('open', () => resolve());
+    ws.once('error', reject);
+  });
+}
+
 /**
  * A control-channel client that records every server message, so a test can
  * wait for the next message of a given type and also inspect the full history.
@@ -51,12 +58,11 @@ export class ControlClient {
   }
 
   static async connect(wsUrl: string): Promise<ControlClient> {
-    const ws = new WebSocket(`${wsUrl}/ws/control`);
-    await new Promise<void>((resolve, reject) => {
-      ws.once('open', () => resolve());
-      ws.once('error', reject);
-    });
-    return new ControlClient(ws);
+    // Listen before the socket opens: a frame can arrive in the same chunk
+    // as the handshake response and would be lost otherwise.
+    const client = new ControlClient(new WebSocket(`${wsUrl}/ws/control`));
+    await opened(client.ws);
+    return client;
   }
 
   send(msg: ClientMessage): void {
@@ -121,12 +127,10 @@ export class TerminalClient {
   }
 
   static async connect(wsUrl: string): Promise<TerminalClient> {
-    const ws = new WebSocket(`${wsUrl}/ws/terminal`);
-    await new Promise<void>((resolve, reject) => {
-      ws.once('open', () => resolve());
-      ws.once('error', reject);
-    });
-    return new TerminalClient(ws);
+    // The server sends buffered output right after the handshake.
+    const client = new TerminalClient(new WebSocket(`${wsUrl}/ws/terminal`));
+    await opened(client.ws);
+    return client;
   }
 
   type(data: string): void {

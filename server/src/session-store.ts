@@ -9,6 +9,8 @@ export interface Session {
   orchestrator: CommandOrchestrator;
   logger: Logger;
   terminalWs: WebSocket | null;
+  /** Shell output produced while no terminal socket was attached. */
+  terminalBacklog: Buffer[];
   controlWs: WebSocket | null;
 }
 

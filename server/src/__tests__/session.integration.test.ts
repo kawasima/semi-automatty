@@ -184,6 +184,29 @@ describe('SSH session', () => {
     }
   });
 
+  it('uses output sent before the session exists', async () => {
+    const early = await startTestSshServer({ greeting: 'Welcome to the test host\r\n$ ' });
+    try {
+      control.send({
+        type: 'connect',
+        config: { type: 'ssh', host: '127.0.0.1', port: early.port, username: early.username, authMethod: 'password', password: early.password },
+      });
+      await control.next('connected');
+      terminal = await TerminalClient.connect(app.wsUrl);
+      // The terminal attaches after `connected` and still gets the banner.
+      await expect.poll(() => terminal!.output).toContain('Welcome to the test host');
+
+      control.send({ type: 'upload-commands', commands: 'echo hi' });
+      control.send({ type: 'start' });
+      // The only prompt was in the early output: without it this would wait
+      // for the 30 s fallback.
+      await control.next('prompt-confirm', () => true, 3_000);
+    } finally {
+      control.send({ type: 'disconnect' });
+      await early.close();
+    }
+  });
+
   it('rejects a wrong password without opening a shell', async () => {
     control.send({ type: 'connect', config: { ...base(), authMethod: 'password', password: 'wrong' } });
     const msg = await control.next('error');

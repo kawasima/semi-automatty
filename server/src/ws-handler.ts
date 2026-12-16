@@ -9,6 +9,8 @@ import { CommandOrchestrator } from './command-orchestrator.js';
 import { Logger } from './logger.js';
 import type { Session } from './session-store.js';
 
+const TERMINAL_BACKLOG_LIMIT = 256 * 1024;
+
 export function setupWebSocket(httpServer: Server): void {
   const terminalWss = new WebSocketServer({ noServer: true });
   const controlWss = new WebSocketServer({ noServer: true });
@@ -33,6 +35,23 @@ export function setupWebSocket(httpServer: Server): void {
   // created it: only that socket can drive it, and it ends when that socket
   // closes, when its shell exits, or when a new session replaces it.
   let session: Session | null = null;
+
+  /**
+   * Sends shell output to the session's terminal, or keeps it until a
+   * terminal attaches (the browser connects its terminal socket only after
+   * `connected`, by which time the shell has usually printed something).
+   */
+  const sendToTerminal = (s: Session, data: Buffer): void => {
+    if (s.terminalWs?.readyState === WebSocket.OPEN) {
+      s.terminalWs.send(data);
+      return;
+    }
+    s.terminalBacklog.push(data);
+    let size = s.terminalBacklog.reduce((n, b) => n + b.length, 0);
+    while (size > TERMINAL_BACKLOG_LIMIT && s.terminalBacklog.length > 1) {
+      size -= s.terminalBacklog.shift()!.length;
+    }
+  };
 
   /** Ends `s` if it is still the current session. Returns whether it was. */
   const endSession = (s: Session): boolean => {
@@ -85,11 +104,17 @@ export function setupWebSocket(httpServer: Server): void {
               sendControl({ type: 'log', entry });
             });
 
+            // Output that arrives before the session exists (an SSH banner,
+            // the first prompt) is kept and handed over once it does:
+            // dropping it would hide the prompt and stall the first command.
+            const early: Buffer[] = [];
+
             const onData = (data: Buffer) => {
               if (owned && session !== owned) return;
-              // Forward shell output to terminal WebSocket
-              if (owned?.terminalWs?.readyState === WebSocket.OPEN) {
-                owned.terminalWs.send(data);
+              if (owned) {
+                sendToTerminal(owned, data);
+              } else {
+                early.push(data);
               }
               const text = data.toString('utf-8');
               // Log terminal output (strip ANSI/VT escape sequences)
@@ -158,10 +183,15 @@ export function setupWebSocket(httpServer: Server): void {
               orchestrator,
               logger,
               terminalWs: null,
+              terminalBacklog: [],
               controlWs: ws,
             };
             if (session) endSession(session); // a concurrent connect finished first
             session = owned;
+            for (const data of early.splice(0)) {
+              sendToTerminal(owned, data);
+              orchestrator.onShellData(data.toString('utf-8'));
+            }
 
             sendControl({ type: 'connected' });
           } catch (err: any) {
@@ -253,6 +283,9 @@ export function setupWebSocket(httpServer: Server): void {
       return;
     }
     bound.terminalWs = ws;
+    for (const data of bound.terminalBacklog.splice(0)) {
+      ws.send(data);
+    }
 
     ws.on('message', (data) => {
       if (session !== bound) return;

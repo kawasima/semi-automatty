@@ -146,20 +146,25 @@ export class CommandOrchestrator {
     if (this.waitingForInitialPrompt) {
       this.promptDetectionBuffer += data;
       this.checkForInitialPrompt();
-      if (this.quiesceTimer) clearTimeout(this.quiesceTimer);
-      this.quiesceTimer = setTimeout(() => this.checkForInitialPrompt(), 100);
+      // Re-check once output goes quiet, in case the prompt arrived split
+      // across chunks; only while still waiting, or the prompt already found
+      // would be acted on twice.
+      if (this.waitingForInitialPrompt) this.scheduleQuiesceCheck(() => this.checkForInitialPrompt());
       return;
     }
 
     if (!this.waitingForCompletion) return;
     this.promptDetectionBuffer += data;
-
-    // Check immediately on each data arrival
     this.checkForPrompt();
+    if (this.waitingForCompletion) this.scheduleQuiesceCheck(() => this.checkForPrompt());
+  }
 
-    // Also schedule a quiesce check in case the prompt arrives split across chunks
+  private scheduleQuiesceCheck(check: () => void): void {
     if (this.quiesceTimer) clearTimeout(this.quiesceTimer);
-    this.quiesceTimer = setTimeout(() => this.checkForPrompt(), 100);
+    this.quiesceTimer = setTimeout(() => {
+      this.quiesceTimer = null;
+      check();
+    }, 100);
   }
 
   /** Stops all pending timers; called when the session ends. */
@@ -243,6 +248,7 @@ export class CommandOrchestrator {
   }
 
   private checkForPrompt(): void {
+    if (!this.waitingForCompletion) return;
     const stripped = this.stripAnsi(this.promptDetectionBuffer);
     // Split on \n, then each line on \r (carriage return). Shells like fish
     // use \r to draw right-prompts and status markers on the same line. Any
@@ -265,6 +271,7 @@ export class CommandOrchestrator {
   }
 
   private checkForInitialPrompt(): void {
+    if (!this.waitingForInitialPrompt) return;
     const stripped = this.stripAnsi(this.promptDetectionBuffer);
     const lines = stripped.split('\n');
     for (let i = lines.length - 1; i >= 0; i--) {
