@@ -3,22 +3,35 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "workspaces": [
+    "client",
+    "server"
+  ],
+  "engines": {
+    "node": "^24.18.0 || ^26.3.0",
+    "npm": ">=11.16.0"
+  },
   "scripts": {
-    "dev": "concurrently \"npm run dev:server\" \"npm run dev:client\"",
-    "dev:server": "cd server && npm run dev",
-    "dev:client": "cd client && npm run dev",
-    "build": "npm run build:client && npm run build:server",
-    "build:server": "cd server && npm run build",
-    "build:client": "cd client && npm run build",
+    "postinstall": "npm run check:runtime",
+    "check:runtime": "node server/src/runtime-check.ts",
+    "dev": "concurrently -n server,client \"npm run dev -w server\" \"npm run dev -w client\"",
+    "build": "npm run build -w client && npm run build -w server",
+    "start": "npm start -w server",
+    "test": "npm test --workspaces --if-present",
+    "test:e2e": "playwright test",
     "screenshots": "tsx scripts/capture-screenshots.ts"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.0",
     "concurrently": "^10.1.0",
-    "playwright": "^1.58.2",
-    "tsx": "^4.19.0",
+    "tsx": "^4.23.16",
     "typescript": "^7.0.2"
   },
   "allowScripts": {
+    "node-pty": true,
+    "better-sqlite3": false,
+    "ssh2": false,
+    "cpu-features": false,
     "esbuild": false,
     "fsevents": false
   }
