@@ -139,7 +139,11 @@ export async function startTestSshServer(
           terms.add(term);
           const t = term;
           t.onData((d) => stream.write(d));
-          stream.on('data', (d: Buffer) => t.write(d.toString('utf-8')));
+          // Input can still arrive after the shell exited; writing it to a
+          // closed PTY fails with EIO.
+          stream.on('data', (d: Buffer) => {
+            if (terms.has(t)) t.write(d.toString('utf-8'));
+          });
           t.onExit(({ exitCode }) => {
             terms.delete(t);
             stream.exit(exitCode);
