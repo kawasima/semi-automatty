@@ -32,10 +32,12 @@ async function checkSqlite(): Promise<void> {
 }
 
 async function checkPty(timeoutMs: number): Promise<void> {
-  const { default: pty } = await import('node-pty');
+  // A named import: node-pty is CommonJS, and tsx (npm run dev) gives its
+  // namespace no `default`, unlike node.
+  const { spawn } = await import('node-pty');
   return new Promise((resolve, reject) => {
     // Spawning the current Node binary avoids depending on any shell.
-    const term = pty.spawn(process.execPath, ['-e', 'process.stdout.write("pty-ok")'], {
+    const term = spawn(process.execPath, ['-e', 'process.stdout.write("pty-ok")'], {
       name: 'xterm-256color',
       cols: 80,
       rows: 24,
