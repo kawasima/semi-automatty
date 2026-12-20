@@ -80,7 +80,7 @@ export type ServerMessage =
    */
   | { type: 'decision-withdrawn'; step: StepId; reason: string }
   | { type: 'command-complete'; index: number; outcome: CommandOutcome }
-  /** `exitStatusesChecked`: whether the shell reported exit statuses during the run. */
+  /** `exitStatusesChecked`: whether the exit status of every command that ran was observed. */
   | { type: 'session-complete'; exitStatusesChecked: boolean }
   | { type: 'error'; message: string }
   | { type: 'connected' }

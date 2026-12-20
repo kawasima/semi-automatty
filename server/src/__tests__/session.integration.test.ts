@@ -78,22 +78,52 @@ function which(name: string): string | null {
   }
 }
 
+/** Whether a bash reports exit statuses: from 5.1 (see shell-integration.ts). Asked of the bash itself. */
+function bashReports(bashPath: string): boolean {
+  const [major, minor] = execFileSync(bashPath, ['-c', 'echo ${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}'], { encoding: 'utf-8' })
+    .trim().split(' ').map(Number);
+  return major > 5 || (major === 5 && minor >= 1);
+}
+
 describe('exit statuses from a real shell', () => {
   // On CI every one of these must be there; elsewhere a missing shell is skipped.
   const shells = (['bash', 'zsh', 'fish'] as const).map((name) => ({ name, path: which(name) }));
 
-  /** A HOME whose startup files set FROM_RC, so a test can see they were read. */
+  /**
+   * A HOME whose startup files set FROM_RC, so a test can see they were read.
+   * The operator's prompt hooks record the status and pipeline statuses they
+   * are given, so a test can see the hook of ours changed neither.
+   */
   let home: string;
   const saved: Record<string, string | undefined> = {};
   beforeEach(() => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-home-'));
-    fs.writeFileSync(path.join(home, '.bashrc'), 'export FROM_RC=bashrc\n');
-    // Debian's /etc/zsh/zshrc runs compinit, which on a CI runner finds group-writable
-    // directories and asks whether to go on; the operator would answer it, the test cannot.
-    fs.writeFileSync(path.join(home, '.zshenv'), 'export FROM_ENV=zshenv\nskip_global_compinit=1\n');
-    fs.writeFileSync(path.join(home, '.zshrc'), 'export FROM_RC=zshrc\n');
+    fs.writeFileSync(path.join(home, '.bashrc'), [
+      'export FROM_RC=bashrc',
+      'PROMPT_COMMAND=\'__seen="${PIPESTATUS[*]}"\'',
+      '',
+    ].join('\n'));
+    fs.writeFileSync(path.join(home, '.zshenv'), [
+      'export FROM_ENV=zshenv',
+      // Debian's /etc/zsh/zshrc runs compinit, which on a CI runner finds group-writable
+      // directories and asks whether to go on; the operator would answer it, the test cannot.
+      'skip_global_compinit=1',
+      '',
+    ].join('\n'));
+    fs.writeFileSync(path.join(home, '.zshrc'), [
+      'export FROM_RC=zshrc',
+      // What the system's and the operator's files are read with, as HISTFILE is set from it.
+      'export RC_ZDOTDIR=${ZDOTDIR-unset}',
+      '__seen_hook() { __seen="$pipestatus" }',
+      'precmd_functions+=(__seen_hook)',
+      '',
+    ].join('\n'));
     fs.mkdirSync(path.join(home, '.config', 'fish'), { recursive: true });
-    fs.writeFileSync(path.join(home, '.config', 'fish', 'config.fish'), 'set -gx FROM_RC config.fish\n');
+    fs.writeFileSync(path.join(home, '.config', 'fish', 'config.fish'), [
+      'set -gx FROM_RC config.fish',
+      'function __seen_hook --on-event fish_prompt; set -g __seen $pipestatus; end',
+      '',
+    ].join('\n'));
     for (const key of ['HOME', 'ZDOTDIR', 'XDG_CONFIG_HOME']) saved[key] = process.env[key];
     process.env.HOME = home;
     delete process.env.ZDOTDIR;
@@ -112,19 +142,26 @@ describe('exit statuses from a real shell', () => {
     for (const dir of homes) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
   });
 
+  /** Confirms the next typed command and returns how it ended. */
+  async function confirmNext() {
+    client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
+    return client.next('command-complete');
+  }
+
   describe.each(shells)('$name', ({ name, path: shellPath }) => {
     const missing = !shellPath;
+    const reports = !!shellPath && (name !== 'bash' || bashReports(shellPath));
     const connection = () => {
       if (!shellPath) throw new Error(`${name} is not installed`);
       return saveConnection({ connectionType: 'local', shellPath, workingDir: os.tmpdir() });
     };
+    const runs = missing ? !process.env.CI : true;
 
-    it.skipIf(missing && !process.env.CI)('completes on exit 0 and stops on another status', async () => {
+    it.skipIf(!runs || !reports)('completes on exit 0 and stops on another status', async () => {
       await openSession(connection());
       client.start(['#!require-exit-status', 'echo rc-$FROM_RC', 'sh -c "exit 3"', 'echo never-run'].join('\n'));
 
-      client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
-      expect(await client.next('command-complete')).toMatchObject({
+      expect(await confirmNext()).toMatchObject({
         index: 1,
         outcome: { result: 'completed', basis: 'exit-status', exitStatus: 0 },
       });
@@ -139,17 +176,49 @@ describe('exit statuses from a real shell', () => {
       expect(client.loggedOutput()).not.toContain('never-run\n');
     });
 
-    it.skipIf(missing && !process.env.CI)('leaves no trace of itself in the output or the environment', async () => {
+    it.skipIf(!runs || !reports)('gives the operator\'s prompt hooks the pipeline statuses they would have had', async () => {
+      await openSession(connection());
+      client.start(name === 'fish'
+        // Quoted: fish joins a list with spaces only in quotes.
+        ? ['false | true', 'echo "seen-$__seen"'].join('\n')
+        : ['false | true', 'echo seen-${__seen}'].join('\n'));
+      await confirmNext();
+      await confirmNext();
+      expect(client.loggedOutput()).toContain('seen-1 0');
+    });
+
+    it.skipIf(!runs || !reports)('leaves no trace of itself in the output or the environment', async () => {
       await openSession(connection());
       client.start(name === 'fish'
         ? 'echo zdot-(set -q ZDOTDIR; and echo set; or echo unset)'
-        : 'echo zdot-${ZDOTDIR:-unset} env-${FROM_ENV:-none}');
-      client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
-      await client.next('command-complete');
+        : 'echo zdot-${ZDOTDIR:-unset} rc-zdot-${RC_ZDOTDIR:-none} env-${FROM_ENV:-none}');
+      await confirmNext();
       expect(client.loggedOutput()).toContain('zdot-unset');
-      if (name === 'zsh') expect(client.loggedOutput()).toContain('env-zshenv');
+      if (name === 'zsh') {
+        expect(client.loggedOutput()).toContain('env-zshenv');
+        // ZDOTDIR was the operator's while their startup files ran, not a directory of ours.
+        expect(client.loggedOutput()).toContain('rc-zdot-unset');
+      }
       // The report is an OSC the terminal does not show: neither the screen's text nor the log carries it.
       expect(client.loggedOutput()).not.toMatch(/6973/);
+    });
+
+    it.skipIf(!runs || !reports || name !== 'zsh')('reports and puts ZDOTDIR back when the operator turns off the startup files after .zshenv', async () => {
+      fs.appendFileSync(path.join(home, '.zshenv'), 'unsetopt RCS\n');
+      await openSession(connection());
+      client.start(['#!require-exit-status', 'echo zdot-${ZDOTDIR:-unset} rc-${FROM_RC:-none}', 'f() { return 1000 }; f'].join('\n'));
+      expect(await confirmNext()).toMatchObject({ outcome: { basis: 'exit-status' } });
+      expect(client.loggedOutput()).toContain('zdot-unset rc-none');
+      client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
+      expect(await client.next('prompt-exit-status')).toMatchObject({ exitStatus: 1000 });
+    });
+
+    it.skipIf(!runs || reports)('says so, and refuses a list that requires them, when the shell does not report them', async () => {
+      await openSession(connection());
+      client.start(['#!require-exit-status', 'echo never-run'].join('\n'));
+      expect((await client.next('error')).message).toMatch(/requires exit statuses, and the shell did not report/);
+      await client.next('state-update', (m) => m.state.phase === 'failed');
+      expect(client.loggedOutput()).not.toContain('never-run');
     });
   });
 });

@@ -7,6 +7,7 @@ import { LocalShell } from './local-shell.js';
 import { CommandOrchestrator } from './command-orchestrator.js';
 import { PromptDetector } from './prompt-detector.js';
 import { ExitStatusReader } from './exit-status.js';
+import { TerminalStream } from './terminal-stream.js';
 import { Logger } from './logger.js';
 import { getConnection, getList, setHostKey } from './db.js';
 import { clientMessage, isOwnOrigin } from './input.js';
@@ -118,17 +119,24 @@ export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: 
       // Validates the prompt pattern before anything is opened.
       detector = new PromptDetector(saved?.promptPattern);
       const prompt = detector;
+      // The one reader of the shell's output: chunks are cut anywhere, and
+      // only a reader that keeps what a chunk left unfinished reads them right.
+      const output = new TerminalStream();
 
       const onData = (data: Buffer) => {
         if (!current()) return;
         // Terminal data goes out from the first byte: the browser's
         // terminal exists before it asks to connect.
         if (owner.readyState === WebSocket.OPEN) owner.send(data, { binary: true });
-        const text = data.toString('utf-8');
-        const clean = cleanForLog(text);
-        if (clean.trim()) logger.log('output', clean);
-        exitStatus?.push(text);
-        prompt.push(text);
+        for (const piece of output.push(data)) {
+          if (piece.kind === 'osc') {
+            exitStatus?.push(piece.payload);
+            continue;
+          }
+          const logged = forLog(piece.text);
+          if (logged.trim()) logger.log('output', logged);
+          prompt.push(piece.text);
+        }
       };
       const onClose = (reason: string) => {
         console.log(`[shell] Connection closed: ${reason}`);
@@ -222,7 +230,7 @@ export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: 
         // Keystrokes. Only the owner's reach the shell, and none while a
         // typed command awaits approval: what runs must be what was approved.
         const session = ownSession();
-        if (session?.orchestrator.acceptsTerminalInput()) session.shell.write(toBuffer(raw));
+        session?.orchestrator.terminalInput(toBuffer(raw));
         return;
       }
 
@@ -309,16 +317,7 @@ function toBuffer(raw: RawData): Buffer {
   return Buffer.from(raw);
 }
 
-/** Terminal output as plain text for the log (ANSI/VT sequences removed). */
-function cleanForLog(text: string): string {
-  return text
-    .replace(/\x1b\[[0-9;?>=]*[a-zA-Z~]/g, '') // CSI sequences (incl. private modes like \x1b[>4;1m)
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '') // OSC sequences
-    .replace(/\x1b[()][0-9A-B]/g, '') // character set selection
-    .replace(/\x1b[>=<#]/g, '') // keypad/ANSI mode
-    .replace(/\x1b\x1b/g, '') // double ESC
-    .replace(/\x1b./g, '') // any remaining 2-byte ESC sequences
-    .replace(/[\x00-\x08\x0e-\x1f\x7f]/g, '') // control chars (keep \t \n \r)
-    .replace(/\r\n/g, '\n') // normalize line endings
-    .replace(/\r/g, '');
+/** Text the terminal showed (see TerminalStream), with line endings as the log keeps them. */
+function forLog(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(/\r/g, '');
 }

@@ -1,39 +1,32 @@
 import { STATUS_OSC } from './shell-integration.js';
 
 /**
- * Reads the exit statuses a shell reports (see shell-integration.ts) from its
- * output, for one session's nonce. A report without that nonce is not the
- * shell's and is ignored.
+ * Reads the exit statuses a shell reports (see shell-integration.ts), from
+ * the OSC strings of its output (see TerminalStream), for one session's
+ * nonce. A report without that nonce is not the shell's and is ignored.
  *
  * Only the latest report since `reset` counts. The shell writes it just
  * before its prompt, so once the prompt is back, the latest report is the
- * status of the command that ended.
+ * status of the command that ended. Whoever presses Enter resets it: a report
+ * from before says nothing about what the shell does after.
  */
 export class ExitStatusReader {
-  private readonly pattern: RegExp;
-  /** Output since the last report, kept so a report split across chunks is read whole. */
-  private pending = '';
+  private readonly prefix: string;
   private status: number | null = null;
 
   constructor(nonce: string) {
-    if (!/^[0-9a-f]+$/.test(nonce)) throw new Error('A nonce is hexadecimal');
-    this.pattern = new RegExp(`\\x1b\\]${STATUS_OSC};${nonce};(\\d{1,3})(?:\\x07|\\x1b\\\\)`, 'g');
+    this.prefix = `${STATUS_OSC};${nonce};`;
   }
 
-  push(data: string): void {
-    const text = this.pending + data;
-    let end = -1;
-    for (const match of text.matchAll(this.pattern)) {
-      this.status = Number(match[1]);
-      end = match.index + match[0].length;
-    }
-    // A report is short: what could still be the start of one is enough to keep.
-    this.pending = (end === -1 ? text : text.slice(end)).slice(-REPORT_MAX);
+  /** The text of one OSC string. */
+  push(payload: string): void {
+    if (!payload.startsWith(this.prefix)) return;
+    const status = parseStatus(payload.slice(this.prefix.length));
+    if (status !== null) this.status = status;
   }
 
   /** Forgets what was reported: only what the shell reports next counts. */
   reset(): void {
-    this.pending = '';
     this.status = null;
   }
 
@@ -43,5 +36,14 @@ export class ExitStatusReader {
   }
 }
 
-/** Longer than any report: OSC number, a 32-digit nonce, three digits, separators. */
-const REPORT_MAX = 64;
+/**
+ * A status as the hooks write it: a decimal integer. bash and fish give 0 to
+ * 255; zsh gives whatever a function returned, a C int, which can be negative
+ * or larger. Every value of a 32-bit int is read; text that is not one is not
+ * a report of ours.
+ */
+export function parseStatus(text: string): number | null {
+  if (!/^-?\d{1,10}$/.test(text)) return null;
+  const n = Number(text);
+  return n >= -(2 ** 31) && n < 2 ** 31 ? n : null;
+}

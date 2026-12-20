@@ -1,0 +1,59 @@
+import { describe, it, expect } from 'vitest';
+import { TerminalStream, type Piece } from '../terminal-stream.js';
+
+/** What `chunks` read in order come to: the text joined, and every OSC string. */
+function read(chunks: Buffer[]): { text: string; osc: string[] } {
+  const stream = new TerminalStream();
+  const pieces: Piece[] = chunks.flatMap((c) => stream.push(c));
+  return {
+    text: pieces.flatMap((p) => (p.kind === 'text' ? [p.text] : [])).join(''),
+    osc: pieces.flatMap((p) => (p.kind === 'osc' ? [p.payload] : [])),
+  };
+}
+
+/** `bytes` cut at every pair of positions, so each piece of it is met split in two and in three. */
+function everyCut(bytes: Buffer): Buffer[][] {
+  const cuts: Buffer[][] = [[bytes]];
+  for (let i = 1; i < bytes.length; i++) {
+    for (let j = i; j < bytes.length; j++) {
+      cuts.push([bytes.subarray(0, i), bytes.subarray(i, j), bytes.subarray(j)]);
+    }
+  }
+  return cuts;
+}
+
+describe('TerminalStream', () => {
+  // Each kind of sequence a shell writes, and characters of two, three and four bytes.
+  const SAMPLE = Buffer.from(
+    'é\x1b[1;32mgrün\x1b[0m\r\n' +
+      '\x1b]0;title\x07\x1b]6973;ab;-12\x1b\\' +
+      '\x1b(B\x1b=\x1bP1$r\x1b\\日本\x1b[?2004h' +
+      '😀$ ',
+  );
+  const EXPECTED = { text: 'égrün\r\n日本😀$ ', osc: ['0;title', '6973;ab;-12'] };
+
+  it('separates the text from the OSC strings and drops the other sequences', () => {
+    expect(read([SAMPLE])).toEqual(EXPECTED);
+  });
+
+  it('reads the same wherever the output is cut', () => {
+    for (const chunks of everyCut(SAMPLE)) expect(read(chunks)).toEqual(EXPECTED);
+  });
+
+  it('drops C0 controls other than tab, line feed and carriage return', () => {
+    expect(read([Buffer.from('a\x07b\x08c\td\x7f\n')]).text).toBe('abc\td\n');
+  });
+
+  it('ends an OSC string at the 8-bit ST and drops the 8-bit CSI', () => {
+    expect(read([Buffer.from('\u009d6973;ab;0\u009c\u009b31mx')])).toEqual({ text: 'x', osc: ['6973;ab;0'] });
+  });
+
+  it('drops an OSC string cancelled by CAN, and one cut short by another sequence', () => {
+    expect(read([Buffer.from('\x1b]6973;ab;0\x18a\x1b]6973;ab;1\x1b[mb')])).toEqual({ text: 'ab', osc: [] });
+  });
+
+  it('consumes an OSC string longer than any it keeps, and keeps reading after it', () => {
+    const long = `\x1b]8;;${'x'.repeat(10_000)}\x07`;
+    expect(read([Buffer.from(`${long}a\x1b]6973;ab;0\x07`)])).toEqual({ text: 'a', osc: ['6973;ab;0'] });
+  });
+});

@@ -6,6 +6,7 @@ import type { ServerMessage } from '../../../shared/protocol.js';
 import { Logger } from '../logger.js';
 import { ExitStatusReader } from '../exit-status.js';
 import { STATUS_OSC } from '../shell-integration.js';
+import { TerminalStream } from '../terminal-stream.js';
 
 const QUIET_MS = 100;
 const TIMEOUT_MS = 30_000;
@@ -37,10 +38,13 @@ function setup(promptPattern?: string, exitStatus: ExitStatusReader | null = nul
     promptTimeoutMs: TIMEOUT_MS,
     exitStatus,
   });
-  /** Shell output, followed by the quiet period that lets it be judged. */
+  const stream = new TerminalStream();
+  /** Shell output, read as the session reads it, followed by the quiet period that lets it be judged. */
   const output = (text: string) => {
-    exitStatus?.push(text);
-    detector.push(text);
+    for (const piece of stream.push(Buffer.from(text))) {
+      if (piece.kind === 'osc') exitStatus?.push(piece.payload);
+      else detector.push(piece.text);
+    }
     vi.advanceTimersByTime(QUIET_MS);
   };
   const of = <T extends ServerMessage['type']>(type: T) =>
@@ -374,6 +378,79 @@ describe('CommandOrchestrator', () => {
       const { orchestrator, of } = reporting('#!require-exit-status\n# step\ntrue');
       expect(of('prompt-confirm')[0]).toMatchObject({ comments: ['step'] });
       expect(orchestrator.currentPhase).toBe('running');
+    });
+
+    it('reads statuses outside 0 to 255, as zsh gives them', () => {
+      const { orchestrator, output, of } = reporting('f\ng');
+      orchestrator.confirm(of('prompt-confirm')[0].step);
+      output(exited(-1));
+      expect(of('prompt-exit-status')[0]).toMatchObject({ exitStatus: -1 });
+      orchestrator.resolve(of('prompt-exit-status')[0].step, 'completed');
+      orchestrator.confirm(of('prompt-confirm')[1].step);
+      output(exited(1000));
+      expect(of('prompt-exit-status')[1]).toMatchObject({ exitStatus: 1000 });
+    });
+
+    it('says the run did not check every status when the operator decided one without a report', () => {
+      const { orchestrator, output, of } = reporting('sleep 100');
+      orchestrator.confirm(of('prompt-confirm')[0].step);
+      vi.advanceTimersByTime(TIMEOUT_MS);
+      orchestrator.resolve(of('prompt-unresolved')[0].step, 'completed');
+      expect(of('session-complete')[0]).toMatchObject({ exitStatusesChecked: false });
+      output(exited(0));
+    });
+  });
+
+  describe('on a shell set up to report exit statuses that does not', () => {
+    const NONCE = 'abcdef0123456789abcdef0123456789';
+    const report = (status: number) => `\x1b]${STATUS_OSC};${NONCE};${status}\x07`;
+
+    it('does not check them when no report came before the first prompt', () => {
+      const t = setup(undefined, new ExitStatusReader(NONCE));
+      t.orchestrator.start('false\necho next');
+      t.output('$ ');
+      t.orchestrator.confirm(t.of('prompt-confirm')[0].step);
+      t.output('$ ');
+      expect(t.of('command-complete')[0].outcome).toEqual({ result: 'completed', basis: 'shell-prompt' });
+      expect(t.of('prompt-exit-status')).toHaveLength(0);
+    });
+
+    it('refuses a list that requires them, having typed nothing', () => {
+      const t = setup(undefined, new ExitStatusReader(NONCE));
+      t.orchestrator.start('#!require-exit-status\ntrue');
+      expect(t.orchestrator.currentPhase).toBe('running');
+      t.output('$ ');
+      expect(t.of('error')[0].message).toMatch(/Line 1: this list requires exit statuses, and the shell did not report/);
+      expect(t.orchestrator.currentPhase).toBe('failed');
+      expect(t.shell.typed()).toEqual([]);
+    });
+
+    it('does not take a report from before the operator pressed Enter for the prompt after it', () => {
+      const t = setup(undefined, new ExitStatusReader(NONCE));
+      // The shell reported; then the operator ran something (exec sh) whose prompt reports nothing.
+      t.output(`${report(0)}$ `);
+      t.orchestrator.terminalInput(Buffer.from('exec sh\r'));
+      t.orchestrator.start('#!require-exit-status\ntrue');
+      t.output('exec sh\r\n$ ');
+      expect(t.of('error')[0].message).toMatch(/requires exit statuses/);
+      expect(t.shell.typed()).toEqual([]);
+    });
+
+    it('checks them when the shell reported after the operator last pressed Enter', () => {
+      const t = setup(undefined, new ExitStatusReader(NONCE));
+      t.orchestrator.terminalInput(Buffer.from('cd /tmp\r'));
+      t.output(`cd /tmp\r\n${report(0)}$ `);
+      t.orchestrator.start('#!require-exit-status\ntrue');
+      expect(t.of('prompt-confirm')).toHaveLength(1);
+    });
+
+    it('decides at the prompt the operator confirms when none was detected', () => {
+      const t = setup(undefined, new ExitStatusReader(NONCE));
+      t.orchestrator.start('#!require-exit-status\ntrue');
+      t.output(`${report(0)}ready? `);
+      vi.advanceTimersByTime(TIMEOUT_MS);
+      t.orchestrator.resolve(t.of('prompt-unresolved')[0].step, 'completed');
+      expect(t.of('prompt-confirm')).toHaveLength(1);
     });
   });
 

@@ -29,7 +29,7 @@ export type CommandStatus =
  * How a command's end was established.
  *
  * - `exit-status`: the shell reported that it exited 0.
- * - `shell-prompt`: the prompt returned on a shell that does not report exit
+ * - `shell-prompt`: the prompt returned, in a run that does not check exit
  *   statuses. This does not say whether it succeeded.
  * - `operator`: the operator decided. `exitStatus` is what the shell reported
  *   when the operator was asked: a status other than 0, or null for a prompt

@@ -459,7 +459,7 @@ class RunSession {
         addLogEntry({
           timestamp: new Date().toISOString(),
           level: 'info',
-          message: msg.exitStatusesChecked ? '=== Run finished ===' : '=== Run finished (exit statuses not checked) ===',
+          message: msg.exitStatusesChecked ? '=== Run finished ===' : '=== Run finished (not every exit status was checked) ===',
         });
         showFinishButton();
         break;

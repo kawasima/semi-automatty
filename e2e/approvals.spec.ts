@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import { expect } from '@playwright/test';
 import { test, awaitingApproval, createList, createLocalConnection, runList, confirmCommand, confirmBar, commandItem, logList, recordTerminalInput } from './support/app.js';
 
@@ -20,14 +21,15 @@ test('OK approves a command and Skip skips one', async ({ page, request }) => {
   await page.click('#btn-skip');
   await expect(commandItem(page, 'echo skipped-')).toHaveClass(/status-skipped/);
   await expect(page.locator('#btn-finish')).toBeVisible();
-  await expect(logList(page)).toContainText('=== Run finished (exit statuses not checked) ===');
+  await expect(logList(page)).toContainText('=== Run finished (not every exit status was checked) ===');
   await expect(commandItem(page, 'echo ok-').locator('.cmd-outcome')).toHaveText('prompt returned');
   await expect(commandItem(page, 'echo skipped-').locator('.cmd-outcome')).toHaveText('skipped');
   await expect(logList(page)).not.toContainText('skipped-2');
 });
 
 test('a command that exits other than 0 stops the run until the operator decides', async ({ page, request }) => {
-  const connection = await createLocalConnection(request, '/bin/bash');
+  // zsh reports exit statuses everywhere the tests run; the bash of macOS (3.2) does not.
+  const connection = await createLocalConnection(request, execFileSync('/usr/bin/which', ['zsh'], { encoding: 'utf-8' }).trim());
   const list = await createList(request, ['#!require-exit-status', 'echo ok-$((40+2))', 'sh -c "exit 3"', 'echo never-$((1+1))'].join('\n'));
   await runList(page, list, connection);
 

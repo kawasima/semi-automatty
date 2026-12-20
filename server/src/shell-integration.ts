@@ -17,11 +17,24 @@ import path from 'path';
 // for the shell's report.
 //
 // Nothing is typed into the shell for this: the shell is started with the
-// hook already defined. fish takes it as an --init-command, which runs after
-// the operator's configuration. bash reads a startup file of ours that sources
-// ~/.bashrc first. zsh reads ours from a ZDOTDIR of ours, whose files source
-// the operator's and then hand ZDOTDIR back. The hook runs before any other
-// prompt hook, so it sees the status the command left.
+// hook already defined, and reads the operator's startup files as it would
+// have without it.
+//
+// - fish takes it as an --init-command, which runs after the operator's
+//   configuration.
+// - bash reads a startup file of ours in place of ~/.bashrc, which reads the
+//   system's and the operator's first, as bash would have.
+// - zsh reads .zshenv from a ZDOTDIR of ours. Ours hands ZDOTDIR back before
+//   anything else, then reads the operator's .zshenv: every file zsh reads
+//   after that is the operator's, read with their ZDOTDIR.
+//
+// The hook is one more prompt hook beside the operator's, and the shells
+// give each one the status and pipeline statuses of the command that ended,
+// whatever ran before it, and restore them after it: it neither depends on
+// its place among them nor changes what the others see. bash does this only
+// from 5.1, for an element of a PROMPT_COMMAND array; an older bash gets no
+// hook. Whether a hook is there at the prompt is not assumed: the run sees
+// whether a report came (see CommandOrchestrator).
 //
 // Other shells are started as they were, and report nothing.
 
@@ -66,8 +79,7 @@ export function shellIntegration(shellPath: string, env: NodeJS.ProcessEnv): She
     }
     case 'zsh': {
       const dir = startupDir();
-      fs.writeFileSync(path.join(dir, '.zshenv'), zshEnv(env), { mode: 0o600 });
-      fs.writeFileSync(path.join(dir, '.zshrc'), zshRc(nonce), { mode: 0o600 });
+      fs.writeFileSync(path.join(dir, '.zshenv'), zshEnv(env, nonce), { mode: 0o600 });
       return { args: [], env: { ZDOTDIR: dir }, nonce, dispose: () => removeDir(dir) };
     }
   }
@@ -77,47 +89,42 @@ function fishHook(nonce: string): string {
   return `function __semi_automatty_status --on-event fish_prompt; printf '\\e]${STATUS_OSC};${nonce};%s\\a' $status; end`;
 }
 
-/** A shell function that writes the report and leaves $? as it found it. */
+/** A shell function that writes the report: the shell restores $? after it. */
 function posixHook(nonce: string): string {
-  return `__semi_automatty_status() { local s=$?; printf '\\033]${STATUS_OSC};${nonce};%s\\007' "$s"; return $s; }`;
+  return `__semi_automatty_status() { printf '\\033]${STATUS_OSC};${nonce};%s\\007' "$?"; }`;
 }
 
 function bashStartup(nonce: string): string {
   return [
+    // What bash reads when no startup file is named: the system's file, where
+    // it is built to read one (Debian, Ubuntu, Arch; there the file exists),
+    // then ~/.bashrc.
+    'if [ -f /etc/bash.bashrc ]; then . /etc/bash.bashrc; fi',
     'if [ -f ~/.bashrc ]; then . ~/.bashrc; fi',
-    posixHook(nonce),
-    // Prepended to the first element, which is the whole of a PROMPT_COMMAND
-    // given as a string and the first command of one given as an array.
-    'PROMPT_COMMAND[0]="__semi_automatty_status${PROMPT_COMMAND[0]:+;${PROMPT_COMMAND[0]}}"',
+    // A string PROMPT_COMMAND becomes the array's first element and runs as before.
+    'if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then',
+    `  ${posixHook(nonce)}`,
+    '  { PROMPT_COMMAND+=(__semi_automatty_status); } 2>/dev/null',
+    'fi',
     '',
   ].join('\n');
 }
 
 /**
- * zsh reads .zshenv and then .zshrc from ZDOTDIR. Ours read the operator's
- * from where they would have been, which their .zshenv may move, and the
- * .zshrc puts ZDOTDIR back to that (or unsets it, if it was not set).
+ * zsh reads .zshenv from ZDOTDIR first of the operator's files (after the
+ * system's /etc/zshenv, which runs with ours). Ours puts ZDOTDIR back as it
+ * was (or unsets it) before reading the operator's .zshenv from where zsh
+ * would have, so zsh goes on to read the rest from wherever that leaves
+ * ZDOTDIR. Should the system's file turn off startup files, ours is not read:
+ * ZDOTDIR stays ours and the shell reports nothing, which the run sees.
  */
-function zshEnv(env: NodeJS.ProcessEnv): string {
+function zshEnv(env: NodeJS.ProcessEnv, nonce: string): string {
   const own = env.ZDOTDIR;
   return [
-    `__semi_automatty_dir="$ZDOTDIR"`,
     own === undefined ? 'unset ZDOTDIR' : `ZDOTDIR=${shellQuote(own)}`,
     `if [ -f "\${ZDOTDIR:-$HOME}/.zshenv" ]; then . "\${ZDOTDIR:-$HOME}/.zshenv"; fi`,
-    // What the operator's ZDOTDIR is after their .zshenv: set, or not.
-    `if [ -n "\${ZDOTDIR+set}" ]; then __semi_automatty_own="$ZDOTDIR"; else unset __semi_automatty_own; fi`,
-    `ZDOTDIR="$__semi_automatty_dir"`,
-    '',
-  ].join('\n');
-}
-
-function zshRc(nonce: string): string {
-  return [
-    `if [ -n "\${__semi_automatty_own+set}" ]; then ZDOTDIR="$__semi_automatty_own"; else unset ZDOTDIR; fi`,
-    `unset __semi_automatty_dir __semi_automatty_own`,
-    `if [ -f "\${ZDOTDIR:-$HOME}/.zshrc" ]; then . "\${ZDOTDIR:-$HOME}/.zshrc"; fi`,
     posixHook(nonce),
-    'precmd_functions=(__semi_automatty_status $precmd_functions)',
+    'precmd_functions+=(__semi_automatty_status)',
     '',
   ].join('\n');
 }
