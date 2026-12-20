@@ -1,6 +1,7 @@
 import { init, Terminal, FitAddon } from 'ghostty-web';
 import type { ClientMessage, ServerMessage, StepId } from '../../shared/protocol.js';
 import type { CommandState, SessionState, LogEntry, ParsedCommand, CommandList, CommandListSummary, ConnectionInput, SavedConnection, SavedConnectionSummary } from '../../shared/types.js';
+import { parseCommandList } from '../../shared/command-parser.js';
 import { TTS } from './tts.js';
 import { HandGestureDetector } from './hand-gesture.js';
 
@@ -438,6 +439,12 @@ class RunSession {
         showUnresolvedBar(msg);
         break;
 
+      case 'prompt-exit-status':
+        // Answered like an unresolved step: completed carries on, failed stops.
+        this.ask({ kind: 'unresolved', step: msg.step, index: msg.index });
+        showExitStatusBar(msg);
+        break;
+
       case 'decision-withdrawn':
         if (this.pending?.step === msg.step) {
           this.pending = null;
@@ -449,7 +456,11 @@ class RunSession {
       case 'session-complete':
         this.pending = null;
         hideDecisionBars();
-        addLogEntry({ timestamp: new Date().toISOString(), level: 'info', message: '=== Run finished (exit statuses not checked) ===' });
+        addLogEntry({
+          timestamp: new Date().toISOString(),
+          level: 'info',
+          message: msg.exitStatusesChecked ? '=== Run finished ===' : '=== Run finished (exit statuses not checked) ===',
+        });
         showFinishButton();
         break;
 
@@ -496,17 +507,11 @@ function renderState(state: SessionState): void {
     else if (cs.status === 'confirming') statusIcon.textContent = '\u25CF ';
     else if (cs.status === 'skipped') statusIcon.textContent = '- ';
     else if (cs.status === 'failed') statusIcon.textContent = '\u2717 ';
+    else if (cs.status === 'exit-reported') statusIcon.textContent = '! ';
     else statusIcon.textContent = '  ';
     div.appendChild(statusIcon);
 
-    const text = document.createTextNode(
-      cs.command.type === 'comment'
-        ? `# ${cs.command.content}`
-        : cs.command.type === 'password'
-          ? '*****'
-          : cs.command.content,
-    );
-    div.appendChild(text);
+    div.appendChild(document.createTextNode(lineText(cs.command)));
     const outcome = outcomeLabel(cs);
     if (outcome) {
       const label = document.createElement('span');
@@ -522,9 +527,23 @@ function renderState(state: SessionState): void {
   }
 }
 
+/** A line of a list as it is shown. */
+function lineText(cmd: ParsedCommand): string {
+  switch (cmd.type) {
+    case 'comment':
+      return `# ${cmd.content}`;
+    case 'directive':
+      return `#!${cmd.content}`;
+    case 'password':
+      return '*****';
+    default:
+      return cmd.content;
+  }
+}
+
 /**
  * What is known about how a step ended: what was observed, never more. A
- * returned prompt does not mean the command succeeded.
+ * returned prompt without an exit status does not mean the command succeeded.
  */
 function outcomeLabel({ command, status, outcome }: CommandState): string | null {
   if (command.type === 'password') {
@@ -532,9 +551,19 @@ function outcomeLabel({ command, status, outcome }: CommandState): string | null
   }
   if (status === 'skipped') return 'skipped';
   if (status === 'unresolved') return 'no prompt yet';
+  if (status === 'exit-reported') return 'awaiting decision';
   if (!outcome) return null;
-  if (outcome.basis === 'shell-prompt') return 'prompt returned';
-  return outcome.result === 'completed' ? 'marked completed' : 'marked failed';
+  switch (outcome.basis) {
+    case 'exit-status':
+      return 'exit 0';
+    case 'shell-prompt':
+      return 'prompt returned';
+    case 'operator': {
+      const marked = outcome.result === 'completed' ? 'marked completed' : 'marked failed';
+      if (outcome.exitStatus === undefined) return marked;
+      return `${outcome.exitStatus === null ? 'no exit status' : `exit ${outcome.exitStatus}`}, ${marked}`;
+    }
+  }
 }
 
 function showConfirmBar(command: ParsedCommand, comments: string[], isPassword: boolean): void {
@@ -585,6 +614,17 @@ function showUnresolvedBar({ index, expecting, waitedMs }: Extract<ServerMessage
   }
 }
 
+/** The command ended without exiting 0 (or without a report): the operator decides whether the run goes on. */
+function showExitStatusBar({ exitStatus }: Extract<ServerMessage, { type: 'prompt-exit-status' }>): void {
+  confirmBar.classList.add('hidden');
+  unresolvedBar.classList.remove('hidden');
+  unresolvedMessage.textContent = exitStatus === null
+    ? 'The prompt returned, but the shell reported no exit status. Decide how the command ended.'
+    : `The command exited with status ${exitStatus}. Carry on with the next command, or stop the run?`;
+  btnMarkCompleted.textContent = exitStatus === null ? 'Mark completed' : 'Carry on';
+  btnMarkFailed.textContent = exitStatus === null ? 'Mark failed' : 'Stop the run';
+}
+
 /** Hides every decision the operator was asked for, forgets a typed password, and stops watching for gestures. */
 function hideDecisionBars(): void {
   passwordField.value = '';
@@ -621,16 +661,6 @@ function addLogEntry(entry: LogEntry): void {
 
 // --- Command Preview ---
 
-function parseCommandsForPreview(content: string): ParsedCommand[] {
-  return content.split('\n').map((raw, i) => {
-    const trimmed = raw.trim();
-    if (trimmed === '') return { lineNumber: i + 1, type: 'empty' as const, raw, content: '' };
-    if (trimmed.startsWith('#')) return { lineNumber: i + 1, type: 'comment' as const, raw, content: trimmed.slice(1).trim() };
-    if (trimmed.startsWith('*****')) return { lineNumber: i + 1, type: 'password' as const, raw, content: '(password input)' };
-    return { lineNumber: i + 1, type: 'command' as const, raw, content: trimmed };
-  });
-}
-
 function renderCommandPreview(container: HTMLElement, commands: ParsedCommand[]): void {
   container.innerHTML = '';
   for (const cmd of commands) {
@@ -648,10 +678,7 @@ function renderCommandPreview(container: HTMLElement, commands: ParsedCommand[])
     statusIcon.textContent = '  ';
     div.appendChild(statusIcon);
 
-    const text = document.createTextNode(
-      cmd.type === 'comment' ? `# ${cmd.content}` : cmd.type === 'password' ? '*****' : cmd.content,
-    );
-    div.appendChild(text);
+    div.appendChild(document.createTextNode(lineText(cmd)));
     container.appendChild(div);
   }
 }
@@ -711,7 +738,7 @@ function openDetailView(list: CommandList): void {
   isEditing = false;
   detailCommandList.classList.remove('hidden');
   detailEditor.classList.add('hidden');
-  renderCommandPreview(detailCommandList, parseCommandsForPreview(list.content));
+  renderCommandPreview(detailCommandList, parseCommandList(list.content));
   showScreen('detail');
 }
 
@@ -737,7 +764,7 @@ async function saveInlineEdit(): Promise<void> {
   const content = detailEditor.value;
   const list = await api<CommandList>('PUT', `/api/command-lists/${currentLoadedList.id}`, { name: currentLoadedList.name, content });
   currentLoadedList = list;
-  renderCommandPreview(detailCommandList, parseCommandsForPreview(list.content));
+  renderCommandPreview(detailCommandList, parseCommandList(list.content));
   exitEditMode();
 }
 

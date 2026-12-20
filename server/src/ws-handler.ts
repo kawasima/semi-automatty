@@ -6,6 +6,7 @@ import { SSHManager } from './ssh-manager.js';
 import { LocalShell } from './local-shell.js';
 import { CommandOrchestrator } from './command-orchestrator.js';
 import { PromptDetector } from './prompt-detector.js';
+import { ExitStatusReader } from './exit-status.js';
 import { Logger } from './logger.js';
 import { getConnection, getList, setHostKey } from './db.js';
 import { clientMessage, isOwnOrigin } from './input.js';
@@ -106,6 +107,8 @@ export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: 
     });
     let detector: PromptDetector | null = null;
     let shell: ShellProvider | null = null;
+    /** Set once a shell that reports exit statuses has started. */
+    let exitStatus: ExitStatusReader | null = null;
     /** Why the attempt was refused, when the reason is ours and not the SSH library's. */
     let refused: string | null = null;
 
@@ -124,6 +127,7 @@ export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: 
         const text = data.toString('utf-8');
         const clean = cleanForLog(text);
         if (clean.trim()) logger.log('output', clean);
+        exitStatus?.push(text);
         prompt.push(text);
       };
       const onClose = (reason: string) => {
@@ -141,6 +145,9 @@ export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: 
         const local = new LocalShell(onData, onClose, onError);
         shell = local;
         local.start(saved?.shellPath, saved?.workingDir, COLS, ROWS);
+        // Assigned before any output arrives: node-pty delivers it on a later turn.
+        const nonce = local.exitStatusNonce;
+        if (nonce) exitStatus = new ExitStatusReader(nonce);
       } else {
         const ssh = new SSHManager(onData, onClose, onError);
         shell = ssh;
@@ -175,6 +182,7 @@ export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: 
         shell,
         orchestrator: new CommandOrchestrator(shell, detector, (out) => current() && send(owner, out), logger, {
           promptTimeoutMs: options.promptTimeoutMs,
+          exitStatus,
         }),
         logger,
       };

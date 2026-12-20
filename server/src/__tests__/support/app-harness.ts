@@ -71,7 +71,11 @@ export class SessionClient {
   private constructor(private ws: WebSocket) {
     ws.on('message', (raw: Buffer, isBinary: boolean) => {
       if (isBinary) {
-        this.output += raw.toString('utf-8');
+        const data = raw.toString('utf-8');
+        this.output += data;
+        // As the browser's terminal does: a shell such as fish 4 asks what the
+        // terminal is (primary device attributes) and waits for the answer.
+        if (/\x1b\[0?c/.test(data)) this.type('\x1b[?62;22c');
         return;
       }
       const msg = JSON.parse(raw.toString()) as ServerMessage;

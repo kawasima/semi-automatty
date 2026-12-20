@@ -1,6 +1,7 @@
-import type { ParsedCommand, CommandStatus, CommandOutcome, PromptKind, SessionPhase, SessionState } from '../../shared/types.js';
+import { DIRECTIVES, type ParsedCommand, type CommandStatus, type CommandOutcome, type PromptKind, type SessionPhase, type SessionState } from '../../shared/types.js';
+import type { ExitStatusReader } from './exit-status.js';
 import type { ServerMessage, StepId } from '../../shared/protocol.js';
-import { parseCommandList } from './command-parser.js';
+import { parseCommandList } from '../../shared/command-parser.js';
 import type { ShellProvider } from './shell-provider.js';
 import type { PromptDetector } from './prompt-detector.js';
 import { Logger } from './logger.js';
@@ -34,6 +35,13 @@ import { Logger } from './logger.js';
 // appears within the timeout, the run does not send anything (it would go to
 // whatever is reading input now); it asks the operator.
 //
+// On a shell that reports exit statuses (see shell-integration.ts), a command
+// whose prompt returned is complete only if it exited 0. Any other status, or
+// a prompt that came back without a report, stops the run until the operator
+// decides whether to carry on. On a shell that does not report them, the
+// returned prompt is all there is, and the run says so. A list that says
+// `#!require-exit-status` is not run on such a shell at all.
+//
 // The run types each command on a line it clears first, so keys typed while
 // the previous command ran do not join it. Clearing relies on the shell's
 // line editing (see CLEAR_LINE); what the shell then does with the line is
@@ -59,11 +67,15 @@ type RunState =
   | { kind: 'executing'; index: number; timer: Timer }
   /** No prompt was seen in time. `index` is null while waiting for the first prompt. */
   | { kind: 'unresolved'; step: StepId; index: number | null }
+  /** Command `index` ended with `exitStatus` other than 0, or null for no report. */
+  | { kind: 'awaiting-exit-decision'; step: StepId; index: number; exitStatus: number | null }
   | { kind: 'finished'; phase: 'completed' | 'failed' | 'aborted' };
 
 export interface OrchestratorOptions {
   /** How long to wait for a prompt before asking the operator. */
   promptTimeoutMs?: number;
+  /** Reads the shell's exit-status reports; null for a shell that makes none. */
+  exitStatus?: ExitStatusReader | null;
 }
 
 export class CommandOrchestrator {
@@ -77,6 +89,7 @@ export class CommandOrchestrator {
   private state: RunState = { kind: 'ready' };
   private lastStep: StepId = 0;
   private readonly promptTimeoutMs: number;
+  private readonly exitStatus: ExitStatusReader | null;
 
   constructor(
     private readonly shell: ShellProvider,
@@ -86,6 +99,7 @@ export class CommandOrchestrator {
     options: OrchestratorOptions = {},
   ) {
     this.promptTimeoutMs = options.promptTimeoutMs ?? 30_000;
+    this.exitStatus = options.exitStatus ?? null;
     detector.onQuiet = () => this.onOutputQuiet();
   }
 
@@ -105,7 +119,12 @@ export class CommandOrchestrator {
    * answer to what is on the line or what the command asked.
    */
   acceptsTerminalInput(): boolean {
-    return this.state.kind !== 'awaiting-approval' && this.state.kind !== 'awaiting-password';
+    return (
+      this.state.kind !== 'awaiting-approval' &&
+      this.state.kind !== 'awaiting-password' &&
+      // The shell is at its prompt: a line typed there would run outside the list.
+      this.state.kind !== 'awaiting-exit-decision'
+    );
   }
 
   start(content: string): void {
@@ -116,16 +135,21 @@ export class CommandOrchestrator {
     this.owners = ownersOf(this.commands);
     this.currentIndex = 0;
 
-    const orphan = this.commands.find((c, i) => c.type === 'password' && this.owners[i] === null);
-    if (orphan) {
-      const message = `Line ${orphan.lineNumber}: ***** must follow the command that asks for the password`;
-      this.logger.log('error', message);
-      this.reject(message);
+    const refusal = this.refusal();
+    if (refusal) {
+      this.logger.log('error', refusal);
+      this.reject(refusal);
       this.finish('failed');
       return;
     }
     const count = this.commands.filter((c) => c.type === 'command').length;
     this.logger.log('info', `Loaded ${count} commands`);
+    this.logger.log(
+      'info',
+      this.exitStatus
+        ? 'The shell reports exit statuses: a command that does not exit 0 stops the run'
+        : 'This shell does not report exit statuses: a returned prompt is all that is observed',
+    );
     this.logger.log('info', 'Run started, waiting for the shell prompt...');
     this.state = { kind: 'awaiting-prompt', timer: this.promptTimer(null) };
     this.broadcastState();
@@ -173,9 +197,16 @@ export class CommandOrchestrator {
     this.advance();
   }
 
-  /** The operator's decision when the end of a step could not be observed. */
+  /**
+   * The operator's decision when the end of a step could not be observed, or
+   * when it did not exit 0.
+   */
   resolve(step: StepId, result: 'completed' | 'failed'): void {
     const s = this.state;
+    if (s.kind === 'awaiting-exit-decision' && s.step === step) {
+      this.complete(s.index, { result, basis: 'operator', exitStatus: s.exitStatus });
+      return;
+    }
     if (s.kind !== 'unresolved' || s.step !== step) return this.rejectStep(step);
     if (s.index === null) {
       if (result === 'completed') {
@@ -208,6 +239,7 @@ export class CommandOrchestrator {
   /** Watches command `index` for its next prompt, from what the shell prints next. */
   private watch(index: number): void {
     this.detector.reset();
+    this.exitStatus?.reset();
     this.statuses[index] = 'executing';
     this.state = { kind: 'executing', index, timer: this.promptTimer(index) };
     this.broadcastState();
@@ -245,8 +277,34 @@ export class CommandOrchestrator {
       this.askPassword(index, input);
     } else if (this.detector.atPrompt('shell-prompt')) {
       this.withdraw('the shell prompt returned');
-      this.complete(index, { result: 'completed', basis: 'shell-prompt' });
+      this.ended(index);
     }
+  }
+
+  /** The prompt returned after command `index`: what its exit status says decides what follows. */
+  private ended(index: number): void {
+    if (!this.exitStatus) {
+      this.complete(index, { result: 'completed', basis: 'shell-prompt' });
+      return;
+    }
+    const exitStatus = this.exitStatus.latest();
+    if (exitStatus === 0) {
+      this.complete(index, { result: 'completed', basis: 'exit-status', exitStatus });
+      return;
+    }
+    this.clearTimer();
+    const step = ++this.lastStep;
+    this.statuses[index] = 'exit-reported';
+    this.state = { kind: 'awaiting-exit-decision', step, index, exitStatus };
+    const line = this.commands[index].lineNumber;
+    this.logger.log(
+      'warn',
+      exitStatus === null
+        ? `The prompt returned without an exit status (line ${line}): the operator decides how it ended`
+        : `Exited with status ${exitStatus} (line ${line}): the run waits for the operator`,
+    );
+    this.sendControl({ type: 'prompt-exit-status', step, index, exitStatus });
+    this.broadcastState();
   }
 
   /**
@@ -321,12 +379,7 @@ export class CommandOrchestrator {
       return;
     }
     this.statuses[index] = 'completed';
-    this.logger.log(
-      'info',
-      outcome.basis === 'shell-prompt'
-        ? `Command ended (line ${line}): shell prompt returned; exit status not checked`
-        : `Command ended (line ${line}): marked completed by the operator`,
-    );
+    this.logger.log('info', `Command ended (line ${line}): ${describe(outcome)}`);
     this.sendControl({ type: 'command-complete', index, outcome });
     this.currentIndex = index + 1;
     this.advance();
@@ -343,7 +396,8 @@ export class CommandOrchestrator {
   /** The comment lines directly above line `index`. */
   private commentsBefore(index: number): string[] {
     const comments: string[] = [];
-    for (let i = index - 1; i >= 0 && (this.commands[i].type === 'comment' || this.commands[i].type === 'empty'); i--) {
+    const between = (c: ParsedCommand) => c.type === 'comment' || c.type === 'empty' || c.type === 'directive';
+    for (let i = index - 1; i >= 0 && between(this.commands[i]); i--) {
       if (this.commands[i].type === 'comment') comments.unshift(this.commands[i].content);
     }
     return comments;
@@ -377,9 +431,30 @@ export class CommandOrchestrator {
       return;
     }
 
-    this.logger.log('info', 'Run finished: every step was handled. Exit statuses were not checked.');
+    this.logger.log(
+      'info',
+      this.exitStatus
+        ? 'Run finished: every step was handled.'
+        : 'Run finished: every step was handled. Exit statuses were not checked.',
+    );
     this.finish('completed');
-    this.sendControl({ type: 'session-complete' });
+    this.sendControl({ type: 'session-complete', exitStatusesChecked: this.exitStatus !== null });
+  }
+
+  /** Why the list cannot be run here, or null if it can. */
+  private refusal(): string | null {
+    for (const c of this.commands) {
+      if (c.type !== 'directive') continue;
+      if (!(DIRECTIVES as readonly string[]).includes(c.content)) {
+        return `Line ${c.lineNumber}: unknown directive #!${c.content} (known: ${DIRECTIVES.map((d) => `#!${d}`).join(', ')})`;
+      }
+      if (c.content === 'require-exit-status' && !this.exitStatus) {
+        return `Line ${c.lineNumber}: this list requires exit statuses, and this connection's shell does not report them (a local fish, bash or zsh does)`;
+      }
+    }
+    const orphan = this.commands.find((c, i) => c.type === 'password' && this.owners[i] === null);
+    if (orphan) return `Line ${orphan.lineNumber}: ***** must follow the command that asks for the password`;
+    return null;
   }
 
   private finish(phase: 'completed' | 'failed' | 'aborted'): void {
@@ -415,6 +490,19 @@ export class CommandOrchestrator {
       accumulatedComments: this.accumulatedComments,
     };
     this.sendControl({ type: 'state-update', state });
+  }
+}
+
+function describe(outcome: CommandOutcome): string {
+  switch (outcome.basis) {
+    case 'exit-status':
+      return 'exit status 0';
+    case 'shell-prompt':
+      return 'shell prompt returned; exit status not checked';
+    case 'operator':
+      if (outcome.exitStatus === undefined) return 'marked completed by the operator';
+      if (outcome.exitStatus === null) return 'no exit status reported; marked completed by the operator';
+      return `exit status ${outcome.exitStatus}; marked completed by the operator`;
   }
 }
 

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
@@ -68,6 +68,89 @@ async function runConfirmThenSkip(): Promise<void> {
   ]);
   expect(client.loggedOutput()).not.toContain('never-run\n');
 }
+
+/** Where `name` is on the PATH, or null. */
+function which(name: string): string | null {
+  try {
+    return execFileSync('/usr/bin/which', [name], { encoding: 'utf-8' }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+describe('exit statuses from a real shell', () => {
+  // On CI every one of these must be there; elsewhere a missing shell is skipped.
+  const shells = (['bash', 'zsh', 'fish'] as const).map((name) => ({ name, path: which(name) }));
+
+  /** A HOME whose startup files set FROM_RC, so a test can see they were read. */
+  let home: string;
+  const saved: Record<string, string | undefined> = {};
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-home-'));
+    fs.writeFileSync(path.join(home, '.bashrc'), 'export FROM_RC=bashrc\n');
+    fs.writeFileSync(path.join(home, '.zshenv'), 'export FROM_ENV=zshenv\n');
+    fs.writeFileSync(path.join(home, '.zshrc'), 'export FROM_RC=zshrc\n');
+    fs.mkdirSync(path.join(home, '.config', 'fish'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.config', 'fish', 'config.fish'), 'set -gx FROM_RC config.fish\n');
+    for (const key of ['HOME', 'ZDOTDIR', 'XDG_CONFIG_HOME']) saved[key] = process.env[key];
+    process.env.HOME = home;
+    delete process.env.ZDOTDIR;
+    delete process.env.XDG_CONFIG_HOME;
+  });
+  const homes: string[] = [];
+  afterEach(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    homes.push(home);
+  });
+  // Not after each test: the shell (fish writes its history there) ends after this describe's hooks.
+  afterAll(() => {
+    for (const dir of homes) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  describe.each(shells)('$name', ({ name, path: shellPath }) => {
+    const missing = !shellPath;
+    const connection = () => {
+      if (!shellPath) throw new Error(`${name} is not installed`);
+      return saveConnection({ connectionType: 'local', shellPath, workingDir: os.tmpdir() });
+    };
+
+    it.skipIf(missing && !process.env.CI)('completes on exit 0 and stops on another status', async () => {
+      await openSession(connection());
+      client.start(['#!require-exit-status', 'echo rc-$FROM_RC', 'sh -c "exit 3"', 'echo never-run'].join('\n'));
+
+      client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
+      expect(await client.next('command-complete')).toMatchObject({
+        index: 1,
+        outcome: { result: 'completed', basis: 'exit-status', exitStatus: 0 },
+      });
+      // The operator's own startup file was read.
+      expect(client.loggedOutput()).toMatch(/rc-(bashrc|zshrc|config\.fish)/);
+
+      client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
+      const failed = await client.next('prompt-exit-status');
+      expect(failed).toMatchObject({ index: 2, exitStatus: 3 });
+      client.send({ type: 'resolve', step: failed.step, result: 'failed' });
+      await client.next('state-update', (m) => m.state.phase === 'failed');
+      expect(client.loggedOutput()).not.toContain('never-run\n');
+    });
+
+    it.skipIf(missing && !process.env.CI)('leaves no trace of itself in the output or the environment', async () => {
+      await openSession(connection());
+      client.start(name === 'fish'
+        ? 'echo zdot-(set -q ZDOTDIR; and echo set; or echo unset)'
+        : 'echo zdot-${ZDOTDIR:-unset} env-${FROM_ENV:-none}');
+      client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
+      await client.next('command-complete');
+      expect(client.loggedOutput()).toContain('zdot-unset');
+      if (name === 'zsh') expect(client.loggedOutput()).toContain('env-zshenv');
+      // The report is an OSC the terminal does not show: neither the screen's text nor the log carries it.
+      expect(client.loggedOutput()).not.toMatch(/6973/);
+    });
+  });
+});
 
 describe('local shell session', () => {
   it('confirms a command and skips one', async () => {

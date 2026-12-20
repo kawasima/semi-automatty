@@ -1,4 +1,5 @@
 import os from 'os';
+import path from 'path';
 import { test as playwrightTest, expect, type APIRequestContext, type BrowserContext, type Locator, type Page } from '@playwright/test';
 import { videoPath, type GestureVideo } from './fake-video.js';
 
@@ -41,10 +42,14 @@ export interface Named {
   name: string;
 }
 
-/** A saved local connection using /bin/sh, so prompt detection does not depend on the developer's shell. */
-export async function createLocalConnection(request: APIRequestContext): Promise<Named> {
+/**
+ * A saved local connection, by default on /bin/sh, so prompt detection does
+ * not depend on the developer's shell. /bin/sh reports no exit statuses;
+ * /bin/bash does.
+ */
+export async function createLocalConnection(request: APIRequestContext, shellPath = '/bin/sh'): Promise<Named> {
   const res = await request.post('/api/connections', {
-    data: { name: unique('sh'), connectionType: 'local', shellPath: '/bin/sh', workingDir: os.tmpdir() },
+    data: { name: unique(path.basename(shellPath)), connectionType: 'local', shellPath, workingDir: os.tmpdir() },
   });
   expect(res.status()).toBe(201);
   return res.json();

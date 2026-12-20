@@ -26,6 +26,26 @@ test('OK approves a command and Skip skips one', async ({ page, request }) => {
   await expect(logList(page)).not.toContainText('skipped-2');
 });
 
+test('a command that exits other than 0 stops the run until the operator decides', async ({ page, request }) => {
+  const connection = await createLocalConnection(request, '/bin/bash');
+  const list = await createList(request, ['#!require-exit-status', 'echo ok-$((40+2))', 'sh -c "exit 3"', 'echo never-$((1+1))'].join('\n'));
+  await runList(page, list, connection);
+
+  await awaitingApproval(page, '$ echo ok-$((40+2))');
+  await page.click('#btn-confirm');
+  await expect(commandItem(page, 'echo ok-').locator('.cmd-outcome')).toHaveText('exit 0');
+
+  await awaitingApproval(page, '$ sh -c "exit 3"');
+  await page.click('#btn-confirm');
+  await expect(page.locator('#unresolved-message')).toHaveText('The command exited with status 3. Carry on with the next command, or stop the run?');
+  await expect(commandItem(page, 'sh -c')).toHaveClass(/status-exit-reported/);
+  await expect(page.locator('#btn-mark-failed')).toBeEnabled();
+  await page.click('#btn-mark-failed');
+  await expect(commandItem(page, 'sh -c').locator('.cmd-outcome')).toHaveText('exit 3, marked failed');
+  await expect(page.locator('#btn-finish')).toBeVisible();
+  await expect(logList(page)).not.toContainText('never-2');
+});
+
 test('Enter approves a command and S skips one', async ({ page, request }) => {
   // The terminal has focus after a confirmation. A shortcut must not also be
   // sent to the shell as terminal input, or the late "\r" runs the next

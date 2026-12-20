@@ -1,9 +1,17 @@
 export interface ParsedCommand {
   lineNumber: number;
-  type: 'command' | 'comment' | 'password' | 'empty';
+  /** A directive (`#!name`) says how the list is run; `content` is its name. */
+  type: 'command' | 'comment' | 'password' | 'directive' | 'empty';
   raw: string;
   content: string;
 }
+
+/**
+ * The directives a list may give. `require-exit-status`: run the list only
+ * on a connection whose shell reports exit statuses.
+ */
+export const DIRECTIVES = ['require-exit-status'] as const;
+export type Directive = (typeof DIRECTIVES)[number];
 
 export type CommandStatus =
   | 'pending'
@@ -11,18 +19,26 @@ export type CommandStatus =
   | 'executing'
   /** Running, but its end was not observed within the timeout. */
   | 'unresolved'
+  /** Ended with an exit status other than 0, or with none reported; the operator decides. */
+  | 'exit-reported'
   | 'completed'
   | 'skipped'
   | 'failed';
 
 /**
- * How a command's end was established: the shell prompt returned, or the
- * operator said so. Neither says whether it succeeded: the exit status is
- * not observed.
+ * How a command's end was established.
+ *
+ * - `exit-status`: the shell reported that it exited 0.
+ * - `shell-prompt`: the prompt returned on a shell that does not report exit
+ *   statuses. This does not say whether it succeeded.
+ * - `operator`: the operator decided. `exitStatus` is what the shell reported
+ *   when the operator was asked: a status other than 0, or null for a prompt
+ *   that came back without a report. It is absent when no prompt was seen.
  */
 export type CommandOutcome =
+  | { result: 'completed'; basis: 'exit-status'; exitStatus: 0 }
   | { result: 'completed'; basis: 'shell-prompt' }
-  | { result: 'completed' | 'failed'; basis: 'operator' };
+  | { result: 'completed' | 'failed'; basis: 'operator'; exitStatus?: number | null };
 
 /**
  * What a running command is expected to show next: the shell prompt, or,

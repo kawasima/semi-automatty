@@ -42,6 +42,20 @@ jobs:
 
       - run: npm run typecheck
 
+      # Every shell that reports exit statuses is run for real by the tests,
+      # which fail on CI when one is missing rather than skip it.
+      - name: Install zsh and fish
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y zsh fish
+          else
+            brew install fish
+          fi
+          bash --version | head -1
+          zsh --version
+          fish --version
+
       # Unit tests and integration tests against a real PTY and SSH server.
       - run: npm test
 

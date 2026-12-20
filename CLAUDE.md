@@ -7,7 +7,7 @@ A web application for semi-automated command execution following runbooks.
 ```text
 client/          Frontend (Vite + Vanilla TypeScript)
 server/          Backend (Express + WebSocket + node-pty + ssh2)
-shared/          Shared type definitions (types.ts, protocol.ts)
+shared/          Shared by client and server (types.ts, protocol.ts, command-parser.ts)
 e2e/             Playwright end-to-end tests
 scripts/         Utility scripts
 data/            SQLite DB files (gitignored)
@@ -52,6 +52,9 @@ Tests never use `data/`: unit/integration tests and E2E use temporary data direc
 | --------- | ------ |
 | `server/src/command-orchestrator.ts` | Run state machine: approval, execution, unresolved steps |
 | `server/src/prompt-detector.ts` | Prompt detection (quiet period, then the last line must match) |
+| `server/src/shell-integration.ts` | Starts fish/bash/zsh with a hook that reports each exit status |
+| `server/src/exit-status.ts` | Reads those reports (this session's nonce only) from the output |
+| `shared/command-parser.ts` | Command list parsing, shared by the run (server) and the preview (client) |
 | `server/src/ws-handler.ts` | The `/ws/session` socket and session ownership (`none`/`connecting`/`open`) |
 | `server/src/local-shell.ts` | Local PTY shell |
 | `server/src/ssh-manager.ts` | SSH connection management |
@@ -70,6 +73,7 @@ Tests never use `data/`: unit/integration tests and E2E use temporary data direc
 ## Command List Format
 
 ```text
+#!require-exit-status (a directive; an unknown one refuses the list)
 # Comment (shown as section description in confirm bar)
 command (one command per line)
 ***** (the password the command above asks for)
@@ -84,7 +88,9 @@ empty lines (ignored)
 - Requests whose Origin is not the server's own, or whose Host is not this machine, get 403 (cross-site WebSocket hijacking, DNS rebinding)
 - An SSH host key other than the trusted one (none on first use) is shown to the operator; the connection waits until it is trusted
 - Answers (confirm, skip, password, resolve) carry the step they answer; the server rejects any other. Keystrokes are ignored while a typed command awaits approval
-- Each command is typed on a cleared line (Ctrl+E, Ctrl+U: emacs-style line editing or a canonical-mode tty; vi mode is not supported). A command ends at the shell prompt; its exit status is not observed, so nothing claims success
+- Each command is typed on a cleared line (Ctrl+E, Ctrl+U: emacs-style line editing or a canonical-mode tty; vi mode is not supported). A command ends at the shell prompt
+- A local fish, bash or zsh is started with a hook (`shell-integration.ts`: fish `--init-command`, bash `--rcfile`, zsh a `ZDOTDIR` of ours; the operator's own startup files are still read, never edited) that writes `OSC 6973;<nonce>;<status>` before each prompt. A command that exits 0 completes (`basis: 'exit-status'`); any other status, or a prompt without a report, stops the run until the operator answers (`prompt-exit-status`, answered with `resolve`, which keystrokes cannot bypass). Other shells and SSH report nothing: the prompt is all that is observed, and nothing claims success. `#!require-exit-status` refuses to start a list on such a connection
+- Nothing is typed into the shell beyond the approved commands and passwords: the exit status comes from the hook, never from a query the run types
 - `*****` is input to the command above it: the run asks for it when that command shows a password prompt, then keeps watching the same command. A skipped password sends nothing and does not advance
 - A decision is about what was observed when it was asked, and is withdrawn (`decision-withdrawn`) when the output shows that changed: a password request ends when the command prints anything else, and the password is sent only if the prompt is still the last output
 - A host key is trusted for the host and port it was seen at; if the connection was edited or deleted meanwhile, nothing is stored and the attempt ends

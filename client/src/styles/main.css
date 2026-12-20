@@ -272,6 +272,10 @@ html, body {
   font-style: italic;
 }
 
+.cmd-item.type-directive {
+  color: var(--text-dim);
+}
+
 .cmd-item.type-password {
   color: var(--orange);
 }
@@ -302,6 +306,11 @@ html, body {
 }
 
 .cmd-item.status-failed {
+  border-left-color: var(--red);
+}
+
+.cmd-item.status-exit-reported {
+  background: rgba(243, 139, 168, 0.1);
   border-left-color: var(--red);
 }
 
