@@ -88,7 +88,9 @@ describe('exit statuses from a real shell', () => {
   beforeEach(() => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-home-'));
     fs.writeFileSync(path.join(home, '.bashrc'), 'export FROM_RC=bashrc\n');
-    fs.writeFileSync(path.join(home, '.zshenv'), 'export FROM_ENV=zshenv\n');
+    // Debian's /etc/zsh/zshrc runs compinit, which on a CI runner finds group-writable
+    // directories and asks whether to go on; the operator would answer it, the test cannot.
+    fs.writeFileSync(path.join(home, '.zshenv'), 'export FROM_ENV=zshenv\nskip_global_compinit=1\n');
     fs.writeFileSync(path.join(home, '.zshrc'), 'export FROM_RC=zshrc\n');
     fs.mkdirSync(path.join(home, '.config', 'fish'), { recursive: true });
     fs.writeFileSync(path.join(home, '.config', 'fish', 'config.fish'), 'set -gx FROM_RC config.fish\n');
