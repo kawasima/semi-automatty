@@ -1,3 +1,4 @@
+import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { test as playwrightTest, expect, type APIRequestContext, type BrowserContext, type Locator, type Page } from '@playwright/test';
@@ -47,6 +48,22 @@ export interface Named {
  * not depend on the developer's shell. /bin/sh reports no exit statuses;
  * /bin/bash does.
  */
+/**
+ * A path a shell command can wait on (`while [ ! -e PATH ]; do sleep 0.01; done`)
+ * until the test calls `open`: the test decides when the command goes on.
+ */
+const gates: string[] = [];
+process.on('exit', () => {
+  for (const dir of gates) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+export function gate(): { path: string; open(): void } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-e2e-gate-'));
+  gates.push(dir);
+  const file = path.join(dir, 'open');
+  return { path: file, open: () => fs.writeFileSync(file, '') };
+}
+
 export async function createLocalConnection(request: APIRequestContext, shellPath = '/bin/sh'): Promise<Named> {
   const res = await request.post('/api/connections', {
     data: { name: unique(path.basename(shellPath)), connectionType: 'local', shellPath, workingDir: os.tmpdir() },

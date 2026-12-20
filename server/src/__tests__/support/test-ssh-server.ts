@@ -57,8 +57,11 @@ export async function startTestSshServer(
      * (dash on Linux). The shell then runs with an empty PS1.
      */
     greeting?: string;
-    /** Delays every authentication answer, to keep a client mid-connect. */
-    authDelayMs?: number;
+    /**
+     * Leaves every authentication request unanswered (event `auth:held`), to
+     * keep a client mid-connect for as long as the test needs.
+     */
+    holdAuth?: boolean;
   } = {},
 ): Promise<TestSshServer> {
   const username = options.username ?? 'tester';
@@ -78,9 +81,12 @@ export async function startTestSshServer(
     // Like sshd for interactive sessions; see SSHManager. ssh2 implements
     // setNoDelay on server connections, but @types/ssh2 does not declare it.
     (client as unknown as { setNoDelay(noDelay: boolean): void }).setNoDelay(true);
-    client.on('close', () => clients.delete(client));
+    client.on('close', () => {
+      clients.delete(client);
+      events.push('connection:closed');
+    });
     client.on('authentication', (ctx: AuthContext) => {
-      if (options.authDelayMs) setTimeout(() => authenticate(ctx), options.authDelayMs);
+      if (options.holdAuth) events.push('auth:held');
       else authenticate(ctx);
     });
     const authenticate = (ctx: AuthContext) => {

@@ -37,8 +37,16 @@ async function openSession(connection: number | 'local', secret?: string, c: Ses
   await c.next('connected');
 }
 
-/** Waits a little to let anything that should not happen, happen. */
-const settle = (ms = 300) => new Promise((r) => setTimeout(r, ms));
+const gates: string[] = [];
+/** A path a command waits on until the test creates it: the test decides when the command goes on. */
+function gatePath(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-gate-'));
+  gates.push(dir);
+  return path.join(dir, 'open');
+}
+afterAll(() => {
+  for (const dir of gates) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 /**
  * Runs COMMANDS: confirms the first step, skips the second, and checks every
@@ -236,10 +244,9 @@ describe('local shell session', () => {
     client.start('read answer; echo got-$answer');
     const prompt = await client.next('prompt-confirm');
 
-    // Enter, or an edit of the typed line, must not run or change it.
+    // Enter, or an edit of the typed line, must not run or change it: had
+    // they reached the shell, `got-yes` below would not be printed.
     client.type('x\r');
-    await settle();
-    expect(client.types()).not.toContain('command-complete');
 
     client.send({ type: 'confirm', step: prompt.step });
     await client.next('state-update', (m) => m.state.commands[0].status === 'executing');
@@ -260,8 +267,9 @@ describe('local shell session', () => {
     client.send({ type: 'confirm', step: first.step });
     const err = await client.next('error');
     expect(err.message).toMatch(/Ignored an answer for step/);
-    await settle();
-    expect(client.loggedOutput()).not.toContain('two-2');
+    // An answer is handled whole before the reply to it: had it approved the
+    // second command, the state saying so would have come first.
+    expect(client.messages.some((m) => m.type === 'state-update' && m.state.commands[1].status === 'executing')).toBe(false);
   });
 
   it('aborts and clears the typed command', async () => {
@@ -290,20 +298,13 @@ describe('local shell session', () => {
   });
 
   it('does not let keys typed while a command ran become part of the next command', async () => {
-    // Typeahead shows up after the prompt ("$ rm "), so the prompt may not be
-    // recognized (bash) and the operator settles the command, as in real use.
-    await client.close();
-    await app.close();
-    app = await startApp({ promptTimeoutMs: 600 });
-    client = await SessionClient.connect(app.wsUrl);
-    await openSession(local());
-    client.start('sleep 0.3\necho two-$((1+1))');
+    // The typeahead is echoed beside the prompt ("$ rm ", or "rm $ "): a
+    // pattern that finds the prompt anywhere on the line.
+    await openSession(saveConnection({ connectionType: 'local', shellPath: '/bin/sh', workingDir: os.tmpdir(), promptPattern: '\\$' }));
+    client.start('true\necho two-$((1+1))');
     client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
-    // Typed while `sleep` runs; the shell reads it once sleep returns.
+    // Typed after Enter: the shell reads it once the command returns.
     client.type('rm ');
-    await expect.poll(() => client.types().filter((t) => t === 'prompt-confirm' || t === 'prompt-unresolved').length, { timeout: 5_000 }).toBe(2);
-    const unresolved = client.messages.find((m) => m.type === 'prompt-unresolved');
-    if (unresolved) client.send({ type: 'resolve', step: unresolved.step, result: 'completed' });
 
     const second = await client.next('prompt-confirm', (m) => m.command.content.startsWith('echo two'));
     client.send({ type: 'confirm', step: second.step });
@@ -330,21 +331,25 @@ describe('local shell session', () => {
     client.start(["printf 'Password: '; read pw; echo len-${#pw}", '*****', 'echo next'].join('\n'));
     client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
     client.send({ type: 'skip', step: (await client.next('prompt-password')).step });
-    await settle();
-    expect(client.types().filter((t) => t === 'prompt-confirm')).toHaveLength(1);
     // The operator answers in the terminal instead.
     client.type('abc\r');
     expect((await client.next('command-complete')).index).toBe(0);
     expect(client.loggedOutput()).toContain('len-3');
     expect((await client.next('prompt-confirm')).command.content).toBe('echo next');
+    // The next command was typed only once this one had ended.
+    const types = client.types();
+    expect(types.indexOf('command-complete')).toBeLessThan(types.lastIndexOf('prompt-confirm'));
+    expect(types.filter((t) => t === 'prompt-confirm')).toHaveLength(2);
   });
 
   it('withdraws a password request the command stopped making, and sends nothing to the shell', async () => {
     await openSession(local());
-    // Asks, gives up after a second without reading, and ends.
-    client.start(["printf 'Password: '; sleep 1; echo; echo gave-up", '*****', 'echo next'].join('\n'));
+    // Asks, and gives up without reading once the test lets it.
+    const gate = gatePath();
+    client.start([`printf 'Password: '; while [ ! -e ${gate} ]; do sleep 0.01; done; echo; echo gave-up`, '*****', 'echo next'].join('\n'));
     client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
     const prompt = await client.next('prompt-password');
+    fs.writeFileSync(gate, '');
     expect((await client.next('decision-withdrawn')).step).toBe(prompt.step);
     expect((await client.next('command-complete')).index).toBe(0);
     const next = await client.next('prompt-confirm');
@@ -368,11 +373,13 @@ describe('local shell session', () => {
 
   it('ends the session when the shell dies while a command awaits approval', async () => {
     await openSession(local());
-    // The first command kills its own shell shortly after returning.
-    client.start('(sleep 0.5; kill -9 $$) &\necho second');
+    // The first command kills its own shell, once the test lets it.
+    const gate = gatePath();
+    client.start(`(while [ ! -e ${gate} ]; do sleep 0.01; done; kill -9 $$) &\necho second`);
     const first = await client.next('prompt-confirm');
     client.send({ type: 'confirm', step: first.step });
     const second = await client.next('prompt-confirm');
+    fs.writeFileSync(gate, '');
     await client.next('disconnected');
 
     client.send({ type: 'confirm', step: second.step });
@@ -481,8 +488,9 @@ describe('SSH session', () => {
   it('rejects an invalid prompt pattern before connecting', async () => {
     client.send({ type: 'connect', connection: saved({ promptPattern: '(' }), secret: sshd.password });
     expect((await client.next('disconnected')).reason).toMatch(/^Connection failed: Invalid prompt pattern/);
-    await settle();
-    expect(sshd.events).toEqual([]);
+    // A connection the refused attempt had opened would reach the server before this one.
+    await openSession(saved(), sshd.password);
+    expect(sshd.events.filter((e) => e.startsWith('auth:') || e.startsWith('connection:'))).toEqual(['auth:password:ok']);
   });
 
   it('asks about an unknown host key once, and remembers the one trusted', async () => {
@@ -521,7 +529,7 @@ describe('SSH session', () => {
       expect((await client.next('error')).message).toBe('No such host key is awaiting a decision');
       client.send({ type: 'disconnect' });
       await client.next('disconnected');
-      await settle();
+      await expect.poll(() => impostor.events).toContain('connection:closed');
       expect(impostor.events.filter((e) => e.startsWith('auth:'))).toEqual([]);
       expect(client.types().slice(from)).not.toContain('connected');
     } finally {
@@ -556,13 +564,13 @@ describe('SSH session', () => {
 
 describe('session lifecycle and ownership', () => {
   let sshd: TestSshServer;
-  /** Answers authentication only after a delay: a client stays mid-connect. */
+  /** Never answers authentication: a client stays mid-connect. */
   let slow: TestSshServer;
   let other: SessionClient | null;
 
   beforeEach(async () => {
     sshd = await startTestSshServer();
-    slow = await startTestSshServer({ authDelayMs: 400 });
+    slow = await startTestSshServer({ holdAuth: true });
     other = null;
   });
 
@@ -621,9 +629,14 @@ describe('session lifecycle and ownership', () => {
 
     client.send({ type: 'confirm', step: prompt.step });
     await client.next('command-complete');
-    // The shell accepts keystrokes again, but only from its owner.
+    // The shell accepts keystrokes again, but only from its owner. The other
+    // client's reply comes after its keystrokes were handled; the owner's line
+    // then reaches the shell after anything they had let through.
     other.type('echo intruder-$((4+4))\r');
-    await settle();
+    other.send({ type: 'confirm', step: prompt.step });
+    await other.next('error');
+    client.type('echo fence-$((5+5))\r');
+    await expect.poll(() => client.loggedOutput()).toContain('fence-10');
     expect(client.loggedOutput()).toContain('owned-6');
     expect(client.loggedOutput()).not.toContain('intruder-8');
     expect(other.output).toBe('');
@@ -633,26 +646,29 @@ describe('session lifecycle and ownership', () => {
     await openSsh();
     client.send({ type: 'disconnect' });
     await client.next('disconnected');
-    await expect.poll(() => shellsClosed()).toBe(1);
-    await settle(200);
+    await expect.poll(() => sshd.events).toContain('connection:closed');
+    // A round trip after the connection closed: a second notice would come before its reply.
+    client.send({ type: 'abort' });
+    await client.next('error');
     expect(client.types().filter((t) => t === 'disconnected')).toHaveLength(1);
   });
 
   it('cancels a connection attempt on disconnect', async () => {
     connectTo(slow);
-    await settle(100);
+    await expect.poll(() => slow.events).toContain('auth:held');
     client.send({ type: 'disconnect' });
     expect((await client.next('disconnected')).reason).toBe('Disconnected by the client');
-    await settle(800); // past the authentication delay
+    await expect.poll(() => slow.events).toContain('connection:closed');
     expect(client.types()).not.toContain('connected');
     expect(slow.events).not.toContain('shell');
   });
 
   it('discards a connection attempt that a newer request superseded', async () => {
     connectTo(slow);
+    await expect.poll(() => slow.events).toContain('auth:held');
     connectTo();
     await client.next('connected');
-    await settle(800); // the first attempt would have completed by now
+    await expect.poll(() => slow.events).toContain('connection:closed');
     expect(client.types().filter((t) => t === 'connected')).toHaveLength(1);
     expect(slow.events).not.toContain('shell');
 
@@ -665,9 +681,9 @@ describe('session lifecycle and ownership', () => {
 
   it('cancels a connection attempt when its socket closes', async () => {
     connectTo(slow);
-    await settle(100);
+    await expect.poll(() => slow.events).toContain('auth:held');
     await client.close();
-    await settle(800);
+    await expect.poll(() => slow.events).toContain('connection:closed');
     expect(slow.events).not.toContain('shell');
 
     // The slot is free for the next client.

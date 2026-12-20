@@ -16,12 +16,16 @@ export interface AppHarness {
   close(): Promise<void>;
 }
 
-/** `promptTimeoutMs` shortens the wait before the operator is asked (default 30 s). */
-export async function startApp(options: { promptTimeoutMs?: number } = {}): Promise<AppHarness> {
+/**
+ * `promptTimeoutMs` shortens the wait before the operator is asked (default
+ * 30 s). The output must be quiet for `quietMs` before a prompt is taken
+ * (default 20 ms here: a test shell prints a few bytes at once).
+ */
+export async function startApp(options: { promptTimeoutMs?: number; quietMs?: number } = {}): Promise<AppHarness> {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-it-'));
   initDB(dataDir);
   const server = http.createServer(createApp({ clientDistDir: dataDir }));
-  setupWebSocket(server, options);
+  setupWebSocket(server, { quietMs: 20, ...options });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as { port: number };
   return {

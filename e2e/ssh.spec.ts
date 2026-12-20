@@ -83,7 +83,7 @@ test('ends the session on a wrong password, and connects on the next try', async
 });
 
 test('Abort while connecting cancels the connection; the run never starts', async ({ page, request }) => {
-  const slow = await startTestSshServer({ authDelayMs: 1_500 });
+  const slow = await startTestSshServer({ holdAuth: true });
   try {
     const connection = await createSshConnection(request, slow);
     const list = await createList(request, 'echo never-$((1+1))');
@@ -91,15 +91,15 @@ test('Abort while connecting cancels the connection; the run never starts', asyn
     await runList(page, list, connection);
     await page.fill('#connect-password', slow.password);
     await page.click('#btn-submit-password');
-    // Once the host key is trusted (its dialog closed), authentication takes
-    // 1.5 s: Abort lands inside it. A click while a dialog is open can be lost.
+    // Authentication is never answered: Abort lands inside it, once the host
+    // key is trusted (its dialog closed). A click while a dialog is open can be lost.
     await expect(logList(page)).toContainText('Trusted host key');
-    expect(slow.events).not.toContain('auth:password:ok');
+    await expect.poll(() => slow.events).toContain('auth:held');
     await page.click('#btn-abort');
     await expect(logList(page)).toContainText('Session ended: Connection cancelled');
     await expect(page.locator('#btn-finish')).toBeVisible();
 
-    await page.waitForTimeout(2_500); // past the authentication delay
+    await expect.poll(() => slow.events).toContain('connection:closed');
     expect(slow.events).not.toContain('shell');
     await expect(confirmBar(page)).toBeHidden();
   } finally {

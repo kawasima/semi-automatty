@@ -51,7 +51,7 @@ const ROWS = 24;
 /** Control messages and keystrokes are small; a paste is the largest. */
 const MAX_MESSAGE_BYTES = 64 * 1024;
 
-export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: number } = {}): void {
+export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: number; quietMs?: number } = {}): void {
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
 
   httpServer.on('upgrade', (req: IncomingMessage, socket, head) => {
@@ -117,7 +117,7 @@ export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: 
       const saved = msg.connection === 'local' ? null : getConnection(msg.connection);
       if (msg.connection !== 'local' && !saved) throw new Error('No such connection');
       // Validates the prompt pattern before anything is opened.
-      detector = new PromptDetector(saved?.promptPattern);
+      detector = new PromptDetector(saved?.promptPattern, options.quietMs);
       const prompt = detector;
       // The one reader of the shell's output: chunks are cut anywhere, and
       // only a reader that keeps what a chunk left unfinished reads them right.
