@@ -33,7 +33,10 @@ export type ClientMessage =
   | { type: 'confirm'; step: StepId }
   | { type: 'confirm-with-password'; step: StepId; password: string }
   | { type: 'skip'; step: StepId }
-  /** The operator's decision for a step whose end the server could not observe. */
+  /**
+   * The operator's decision for a step whose end the server could not
+   * observe, or whose exit status was not 0 (prompt-exit-status).
+   */
   | { type: 'resolve'; step: StepId; result: 'completed' | 'failed' }
   | { type: 'abort' }
   | { type: 'resize'; cols: number; rows: number };
@@ -65,13 +68,20 @@ export type ServerMessage =
    */
   | { type: 'prompt-unresolved'; step: StepId; index: number | null; expecting: PromptKind; waitedMs: number }
   /**
+   * Command `index` ended, and the shell reported an exit status other than
+   * 0 (or, as null, reported none). Nothing runs until the operator answers
+   * with `resolve`: completed carries on, failed stops the run.
+   */
+  | { type: 'prompt-exit-status'; step: StepId; index: number; exitStatus: number | null }
+  /**
    * A decision the server asked for no longer applies: what it was about
    * changed (the password prompt went away, the prompt returned). An answer
    * to `step` is rejected from now on.
    */
   | { type: 'decision-withdrawn'; step: StepId; reason: string }
   | { type: 'command-complete'; index: number; outcome: CommandOutcome }
-  | { type: 'session-complete' }
+  /** `exitStatusesChecked`: whether the exit status of every command that ran was observed. */
+  | { type: 'session-complete'; exitStatusesChecked: boolean }
   | { type: 'error'; message: string }
   | { type: 'connected' }
   /** The session, or the attempt to open one, is over (including a failed connect). */

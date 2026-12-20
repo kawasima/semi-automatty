@@ -16,12 +16,16 @@ export interface AppHarness {
   close(): Promise<void>;
 }
 
-/** `promptTimeoutMs` shortens the wait before the operator is asked (default 30 s). */
-export async function startApp(options: { promptTimeoutMs?: number } = {}): Promise<AppHarness> {
+/**
+ * `promptTimeoutMs` shortens the wait before the operator is asked (default
+ * 30 s). The output must be quiet for `quietMs` before a prompt is taken
+ * (default 20 ms here: a test shell prints a few bytes at once).
+ */
+export async function startApp(options: { promptTimeoutMs?: number; quietMs?: number } = {}): Promise<AppHarness> {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-it-'));
   initDB(dataDir);
   const server = http.createServer(createApp({ clientDistDir: dataDir }));
-  setupWebSocket(server, options);
+  setupWebSocket(server, { quietMs: 20, ...options });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as { port: number };
   return {
@@ -71,7 +75,11 @@ export class SessionClient {
   private constructor(private ws: WebSocket) {
     ws.on('message', (raw: Buffer, isBinary: boolean) => {
       if (isBinary) {
-        this.output += raw.toString('utf-8');
+        const data = raw.toString('utf-8');
+        this.output += data;
+        // As the browser's terminal does: a shell such as fish 4 asks what the
+        // terminal is (primary device attributes) and waits for the answer.
+        if (/\x1b\[0?c/.test(data)) this.type('\x1b[?62;22c');
         return;
       }
       const msg = JSON.parse(raw.toString()) as ServerMessage;
@@ -132,7 +140,7 @@ export class SessionClient {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         const seen = this.messages.map((m) => m.type).join(', ');
-        throw new Error(`timed out waiting for ${type}; received: ${seen}`);
+        throw new Error(`timed out waiting for ${type}; received: ${seen}; terminal output ends ${JSON.stringify(this.output.slice(-400))}`);
       }
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, remaining);

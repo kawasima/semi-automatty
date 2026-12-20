@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
@@ -7,6 +7,8 @@ import http from 'http';
 import type { ConnectionInput } from '../../../shared/types.js';
 import { startApp, SessionClient, saveConnection, type AppHarness } from './support/app-harness.js';
 import { startTestSshServer, type TestSshServer } from './support/test-ssh-server.js';
+import pty from 'node-pty';
+import { shellIntegration, STATUS_OSC } from '../shell-integration.js';
 import { deleteConnection, getConnection, setHostKey, updateConnection } from '../db.js';
 
 // End-to-end session flow over the real WebSocket protocol, against a real
@@ -37,8 +39,16 @@ async function openSession(connection: number | 'local', secret?: string, c: Ses
   await c.next('connected');
 }
 
-/** Waits a little to let anything that should not happen, happen. */
-const settle = (ms = 300) => new Promise((r) => setTimeout(r, ms));
+const gates: string[] = [];
+/** A path a command waits on until the test creates it: the test decides when the command goes on. */
+function gatePath(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-gate-'));
+  gates.push(dir);
+  return path.join(dir, 'open');
+}
+afterAll(() => {
+  for (const dir of gates) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 /**
  * Runs COMMANDS: confirms the first step, skips the second, and checks every
@@ -69,6 +79,240 @@ async function runConfirmThenSkip(): Promise<void> {
   expect(client.loggedOutput()).not.toContain('never-run\n');
 }
 
+/** Where `name` is on the PATH, or null. */
+function which(name: string): string | null {
+  try {
+    return execFileSync('/usr/bin/which', [name], { encoding: 'utf-8' }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a bash reports exit statuses: from 5.1 (see shell-integration.ts). Asked of the bash itself. */
+function bashReports(bashPath: string): boolean {
+  const [major, minor] = execFileSync(bashPath, ['-c', 'echo ${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}'], { encoding: 'utf-8' })
+    .trim().split(' ').map(Number);
+  return major > 5 || (major === 5 && minor >= 1);
+}
+
+/**
+ * The trace of what `shellPath` runs from its startup files (-x), with
+ * `args` before it, in `env`: the commands traced, in order.
+ */
+function startupTrace(shellPath: string, args: string[], env: NodeJS.ProcessEnv): Promise<string[]> {
+  return new Promise((resolve, reject) => {
+    let out = '';
+    const term = pty.spawn(shellPath, [...args, '-x'], {
+      cols: 200, rows: 24, cwd: os.tmpdir(),
+      // Debian's /etc/zsh/zshrc runs compinit unless told not to, and on a CI
+      // runner compinit asks about group-writable directories; with ZDOTDIR
+      // empty, no file of the test's is there to tell it.
+      env: { ...env, PS4: '+trace+ ', skip_global_compinit: '1' } as Record<string, string>,
+    });
+    // A shell that asks something at startup never reaches the `exit` below:
+    // fail with what it showed rather than at the test's timeout.
+    const timer = setTimeout(() => {
+      term.kill();
+      reject(new Error(`${shellPath} did not exit; its output ends ${JSON.stringify(out.slice(-300))}`));
+    }, 5_000);
+    term.onData((d) => {
+      out += d;
+      // fish 4 asks what the terminal is; the others never do.
+      if (/\x1b\[0?c/.test(d)) term.write('\x1b[?62;22c');
+    });
+    // bash repeats PS4's first character for each level of sourcing: a file
+    // ours sources is one level deeper. The commands are what is compared.
+    term.onExit(() => {
+      clearTimeout(timer);
+      resolve(out.split(/\r?\n/).flatMap((l) => {
+        const m = /^\++trace\+ (.*)$/.exec(l);
+        return m ? [m[1]] : [];
+      }));
+    });
+    // Read once the startup files have run: the shell exits at its first prompt.
+    term.write('exit\r');
+  });
+}
+
+describe('exit statuses from a real shell', () => {
+  // On CI every one of these must be there; elsewhere a missing shell is skipped.
+  const shells = (['bash', 'zsh', 'fish'] as const).map((name) => ({ name, path: which(name) }));
+
+  /**
+   * A HOME whose startup files set FROM_RC, so a test can see they were read.
+   * The operator's prompt hooks record the status and pipeline statuses they
+   * are given, so a test can see the hook of ours changed neither.
+   */
+  let home: string;
+  const saved: Record<string, string | undefined> = {};
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-home-'));
+    fs.writeFileSync(path.join(home, '.bashrc'), [
+      'export FROM_RC=bashrc',
+      'PROMPT_COMMAND=\'__seen="${PIPESTATUS[*]}"\'',
+      '',
+    ].join('\n'));
+    fs.writeFileSync(path.join(home, '.zshenv'), [
+      'export FROM_ENV=zshenv',
+      // Debian's /etc/zsh/zshrc runs compinit, which on a CI runner finds group-writable
+      // directories and asks whether to go on; the operator would answer it, the test cannot.
+      'skip_global_compinit=1',
+      '',
+    ].join('\n'));
+    fs.writeFileSync(path.join(home, '.zshrc'), [
+      'export FROM_RC=zshrc',
+      // What the system's and the operator's files are read with, as HISTFILE is set from it.
+      'export RC_ZDOTDIR=${ZDOTDIR-unset}',
+      '__seen_hook() { __seen="$pipestatus" }',
+      'precmd_functions+=(__seen_hook)',
+      '',
+    ].join('\n'));
+    fs.mkdirSync(path.join(home, '.config', 'fish'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.config', 'fish', 'config.fish'), [
+      'set -gx FROM_RC config.fish',
+      'function __seen_hook --on-event fish_prompt; set -g __seen $pipestatus; end',
+      '',
+    ].join('\n'));
+    for (const key of ['HOME', 'ZDOTDIR', 'XDG_CONFIG_HOME']) saved[key] = process.env[key];
+    process.env.HOME = home;
+    delete process.env.ZDOTDIR;
+    delete process.env.XDG_CONFIG_HOME;
+  });
+  const homes: string[] = [];
+  afterEach(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    homes.push(home);
+  });
+  // Not after each test: the shell (fish writes its history there) ends after this describe's hooks.
+  afterAll(() => {
+    for (const dir of homes) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  /** Confirms the next typed command and returns how it ended. */
+  async function confirmNext() {
+    client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
+    return client.next('command-complete');
+  }
+
+  describe.each(shells)('$name', ({ name, path: shellPath }) => {
+    // Two separate questions. A shell that is not installed is skipped here
+    // and fails on CI (connection() throws). Of an installed one, the shell
+    // itself says whether it reports; a missing one is taken to, so that
+    // every test of it runs, and fails, on CI.
+    const skipMissing = !shellPath && !process.env.CI;
+    const reports = !shellPath || name !== 'bash' || bashReports(shellPath);
+    const connection = () => {
+      if (!shellPath) throw new Error(`${name} is not installed`);
+      return saveConnection({ connectionType: 'local', shellPath, workingDir: os.tmpdir() });
+    };
+
+    it.skipIf(skipMissing || !reports)('completes on exit 0 and stops on another status', async () => {
+      await openSession(connection());
+      client.start(['#!require-exit-status', 'echo rc-$FROM_RC', 'sh -c "exit 3"', 'echo never-run'].join('\n'));
+
+      expect(await confirmNext()).toMatchObject({
+        index: 1,
+        outcome: { result: 'completed', basis: 'exit-status', exitStatus: 0 },
+      });
+      // The operator's own startup file was read.
+      expect(client.loggedOutput()).toMatch(/rc-(bashrc|zshrc|config\.fish)/);
+
+      client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
+      const failed = await client.next('prompt-exit-status');
+      expect(failed).toMatchObject({ index: 2, exitStatus: 3 });
+      client.send({ type: 'resolve', step: failed.step, result: 'failed' });
+      await client.next('state-update', (m) => m.state.phase === 'failed');
+      expect(client.loggedOutput()).not.toContain('never-run\n');
+    });
+
+    it.skipIf(skipMissing || !reports)('gives the operator\'s prompt hooks the pipeline statuses they would have had', async () => {
+      await openSession(connection());
+      client.start(name === 'fish'
+        // Quoted: fish joins a list with spaces only in quotes.
+        ? ['false | true', 'echo "seen-$__seen"'].join('\n')
+        : ['false | true', 'echo seen-${__seen}'].join('\n'));
+      await confirmNext();
+      await confirmNext();
+      expect(client.loggedOutput()).toContain('seen-1 0');
+    });
+
+    it.skipIf(skipMissing || !reports)('leaves no trace of itself in the output or the environment', async () => {
+      await openSession(connection());
+      client.start(name === 'fish'
+        ? 'echo zdot-(set -q ZDOTDIR; and echo set; or echo unset)'
+        : 'echo zdot-${ZDOTDIR:-unset} rc-zdot-${RC_ZDOTDIR:-none} env-${FROM_ENV:-none}');
+      await confirmNext();
+      expect(client.loggedOutput()).toContain('zdot-unset');
+      if (name === 'zsh') {
+        expect(client.loggedOutput()).toContain('env-zshenv');
+        // ZDOTDIR was the operator's while their startup files ran, not a directory of ours.
+        expect(client.loggedOutput()).toContain('rc-zdot-unset');
+      }
+      // The report is an OSC the terminal does not show: neither the screen's text nor the log carries it.
+      expect(client.loggedOutput()).not.toMatch(/6973/);
+    });
+
+    it.skipIf(skipMissing || !reports || name !== 'zsh')('reports and puts ZDOTDIR back when the operator turns off the startup files after .zshenv', async () => {
+      fs.appendFileSync(path.join(home, '.zshenv'), 'unsetopt RCS\n');
+      await openSession(connection());
+      client.start(['#!require-exit-status', 'echo zdot-${ZDOTDIR:-unset} rc-${FROM_RC:-none}', 'f() { return 1000 }; f'].join('\n'));
+      expect(await confirmNext()).toMatchObject({ outcome: { basis: 'exit-status' } });
+      expect(client.loggedOutput()).toContain('zdot-unset rc-none');
+      client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
+      expect(await client.next('prompt-exit-status')).toMatchObject({ exitStatus: 1000 });
+    });
+
+    // zsh looks for its files in ZDOTDIR if it is set, even to nothing, and in HOME if not.
+    const zdotdirs = name === 'zsh' ? [undefined, '', 'own'] as const : [undefined] as const;
+    it.skipIf(skipMissing || name === 'fish').each(zdotdirs)('reads the system\'s and the operator\'s startup files once each, as the shell alone does (ZDOTDIR %s)', async (zdotdir) => {
+      if (!shellPath) throw new Error(`${name} is not installed`);
+      if (zdotdir === 'own') {
+        const own = path.join(home, 'zdot');
+        fs.mkdirSync(own);
+        fs.writeFileSync(path.join(own, '.zshenv'), 'export FROM_OWN_ZDOTDIR=1\nskip_global_compinit=1\n');
+        fs.writeFileSync(path.join(own, '.zshrc'), 'export OWN_RC=1\n');
+      }
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      if (zdotdir === 'own') env.ZDOTDIR = path.join(home, 'zdot');
+      else if (zdotdir === '') env.ZDOTDIR = '';
+      // The shell traces every command of its startup files (-x) with PS4 as
+      // the prefix. Without and with the hook, the traces differ only in
+      // the lines of ours.
+      const ours = new RegExp(`__semi_automatty|BASH_VERSINFO|PROMPT_COMMAND\\+=|precmd_functions\\+=|\\.bashrc|\\.zshenv|ZDOTDIR|\\]${STATUS_OSC};`);
+      const integration = shellIntegration(shellPath, env)!;
+      try {
+        const hooked = await startupTrace(shellPath, integration.args, { ...env, ...integration.env });
+        if (zdotdir === '') {
+          // zsh reads no $HOME/.zshenv when ZDOTDIR is empty. Compared with
+          // the shell alone, it would offer the new-user wizard here, which
+          // ours keeps it from (see shell-integration.ts), so the traces
+          // are not compared whole.
+          expect(hooked).not.toContain('export FROM_ENV=zshenv');
+          return;
+        }
+        const plain = await startupTrace(shellPath, [], env);
+        // A `return` right after a line of ours is the end of a function of ours.
+        const theirs = (trace: string[]) => trace.filter((line, i) => !ours.test(line) && !(/^return -?\d+$/.test(line) && ours.test(trace[i - 1] ?? '')));
+        expect(theirs(hooked)).toEqual(theirs(plain));
+        expect(plain.length).toBeGreaterThan(0);
+      } finally {
+        integration.dispose();
+      }
+    });
+
+    it.skipIf(skipMissing || reports)('says so, and refuses a list that requires them, when the shell does not report them', async () => {
+      await openSession(connection());
+      client.start(['#!require-exit-status', 'echo never-run'].join('\n'));
+      expect((await client.next('error')).message).toMatch(/requires exit statuses, and the shell did not report/);
+      await client.next('state-update', (m) => m.state.phase === 'failed');
+      expect(client.loggedOutput()).not.toContain('never-run');
+    });
+  });
+});
+
 describe('local shell session', () => {
   it('confirms a command and skips one', async () => {
     await openSession(local());
@@ -82,10 +326,9 @@ describe('local shell session', () => {
     client.start('read answer; echo got-$answer');
     const prompt = await client.next('prompt-confirm');
 
-    // Enter, or an edit of the typed line, must not run or change it.
+    // Enter, or an edit of the typed line, must not run or change it: had
+    // they reached the shell, `got-yes` below would not be printed.
     client.type('x\r');
-    await settle();
-    expect(client.types()).not.toContain('command-complete');
 
     client.send({ type: 'confirm', step: prompt.step });
     await client.next('state-update', (m) => m.state.commands[0].status === 'executing');
@@ -106,8 +349,9 @@ describe('local shell session', () => {
     client.send({ type: 'confirm', step: first.step });
     const err = await client.next('error');
     expect(err.message).toMatch(/Ignored an answer for step/);
-    await settle();
-    expect(client.loggedOutput()).not.toContain('two-2');
+    // An answer is handled whole before the reply to it: had it approved the
+    // second command, the state saying so would have come first.
+    expect(client.messages.some((m) => m.type === 'state-update' && m.state.commands[1].status === 'executing')).toBe(false);
   });
 
   it('aborts and clears the typed command', async () => {
@@ -136,20 +380,13 @@ describe('local shell session', () => {
   });
 
   it('does not let keys typed while a command ran become part of the next command', async () => {
-    // Typeahead shows up after the prompt ("$ rm "), so the prompt may not be
-    // recognized (bash) and the operator settles the command, as in real use.
-    await client.close();
-    await app.close();
-    app = await startApp({ promptTimeoutMs: 600 });
-    client = await SessionClient.connect(app.wsUrl);
-    await openSession(local());
-    client.start('sleep 0.3\necho two-$((1+1))');
+    // The typeahead is echoed beside the prompt ("$ rm ", or "rm $ "): a
+    // pattern that finds the prompt anywhere on the line.
+    await openSession(saveConnection({ connectionType: 'local', shellPath: '/bin/sh', workingDir: os.tmpdir(), promptPattern: '\\$' }));
+    client.start('true\necho two-$((1+1))');
     client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
-    // Typed while `sleep` runs; the shell reads it once sleep returns.
+    // Typed after Enter: the shell reads it once the command returns.
     client.type('rm ');
-    await expect.poll(() => client.types().filter((t) => t === 'prompt-confirm' || t === 'prompt-unresolved').length, { timeout: 5_000 }).toBe(2);
-    const unresolved = client.messages.find((m) => m.type === 'prompt-unresolved');
-    if (unresolved) client.send({ type: 'resolve', step: unresolved.step, result: 'completed' });
 
     const second = await client.next('prompt-confirm', (m) => m.command.content.startsWith('echo two'));
     client.send({ type: 'confirm', step: second.step });
@@ -176,21 +413,25 @@ describe('local shell session', () => {
     client.start(["printf 'Password: '; read pw; echo len-${#pw}", '*****', 'echo next'].join('\n'));
     client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
     client.send({ type: 'skip', step: (await client.next('prompt-password')).step });
-    await settle();
-    expect(client.types().filter((t) => t === 'prompt-confirm')).toHaveLength(1);
     // The operator answers in the terminal instead.
     client.type('abc\r');
     expect((await client.next('command-complete')).index).toBe(0);
     expect(client.loggedOutput()).toContain('len-3');
     expect((await client.next('prompt-confirm')).command.content).toBe('echo next');
+    // The next command was typed only once this one had ended.
+    const types = client.types();
+    expect(types.indexOf('command-complete')).toBeLessThan(types.lastIndexOf('prompt-confirm'));
+    expect(types.filter((t) => t === 'prompt-confirm')).toHaveLength(2);
   });
 
   it('withdraws a password request the command stopped making, and sends nothing to the shell', async () => {
     await openSession(local());
-    // Asks, gives up after a second without reading, and ends.
-    client.start(["printf 'Password: '; sleep 1; echo; echo gave-up", '*****', 'echo next'].join('\n'));
+    // Asks, and gives up without reading once the test lets it.
+    const gate = gatePath();
+    client.start([`printf 'Password: '; while [ ! -e ${gate} ]; do sleep 0.01; done; echo; echo gave-up`, '*****', 'echo next'].join('\n'));
     client.send({ type: 'confirm', step: (await client.next('prompt-confirm')).step });
     const prompt = await client.next('prompt-password');
+    fs.writeFileSync(gate, '');
     expect((await client.next('decision-withdrawn')).step).toBe(prompt.step);
     expect((await client.next('command-complete')).index).toBe(0);
     const next = await client.next('prompt-confirm');
@@ -214,11 +455,13 @@ describe('local shell session', () => {
 
   it('ends the session when the shell dies while a command awaits approval', async () => {
     await openSession(local());
-    // The first command kills its own shell shortly after returning.
-    client.start('(sleep 0.5; kill -9 $$) &\necho second');
+    // The first command kills its own shell, once the test lets it.
+    const gate = gatePath();
+    client.start(`(while [ ! -e ${gate} ]; do sleep 0.01; done; kill -9 $$) &\necho second`);
     const first = await client.next('prompt-confirm');
     client.send({ type: 'confirm', step: first.step });
     const second = await client.next('prompt-confirm');
+    fs.writeFileSync(gate, '');
     await client.next('disconnected');
 
     client.send({ type: 'confirm', step: second.step });
@@ -327,8 +570,9 @@ describe('SSH session', () => {
   it('rejects an invalid prompt pattern before connecting', async () => {
     client.send({ type: 'connect', connection: saved({ promptPattern: '(' }), secret: sshd.password });
     expect((await client.next('disconnected')).reason).toMatch(/^Connection failed: Invalid prompt pattern/);
-    await settle();
-    expect(sshd.events).toEqual([]);
+    // A connection the refused attempt had opened would reach the server before this one.
+    await openSession(saved(), sshd.password);
+    expect(sshd.events.filter((e) => e.startsWith('auth:') || e.startsWith('connection:'))).toEqual(['auth:password:ok']);
   });
 
   it('asks about an unknown host key once, and remembers the one trusted', async () => {
@@ -367,7 +611,7 @@ describe('SSH session', () => {
       expect((await client.next('error')).message).toBe('No such host key is awaiting a decision');
       client.send({ type: 'disconnect' });
       await client.next('disconnected');
-      await settle();
+      await expect.poll(() => impostor.events).toContain('connection:closed');
       expect(impostor.events.filter((e) => e.startsWith('auth:'))).toEqual([]);
       expect(client.types().slice(from)).not.toContain('connected');
     } finally {
@@ -402,13 +646,13 @@ describe('SSH session', () => {
 
 describe('session lifecycle and ownership', () => {
   let sshd: TestSshServer;
-  /** Answers authentication only after a delay: a client stays mid-connect. */
+  /** Never answers authentication: a client stays mid-connect. */
   let slow: TestSshServer;
   let other: SessionClient | null;
 
   beforeEach(async () => {
     sshd = await startTestSshServer();
-    slow = await startTestSshServer({ authDelayMs: 400 });
+    slow = await startTestSshServer({ holdAuth: true });
     other = null;
   });
 
@@ -467,9 +711,14 @@ describe('session lifecycle and ownership', () => {
 
     client.send({ type: 'confirm', step: prompt.step });
     await client.next('command-complete');
-    // The shell accepts keystrokes again, but only from its owner.
+    // The shell accepts keystrokes again, but only from its owner. The other
+    // client's reply comes after its keystrokes were handled; the owner's line
+    // then reaches the shell after anything they had let through.
     other.type('echo intruder-$((4+4))\r');
-    await settle();
+    other.send({ type: 'confirm', step: prompt.step });
+    await other.next('error');
+    client.type('echo fence-$((5+5))\r');
+    await expect.poll(() => client.loggedOutput()).toContain('fence-10');
     expect(client.loggedOutput()).toContain('owned-6');
     expect(client.loggedOutput()).not.toContain('intruder-8');
     expect(other.output).toBe('');
@@ -479,26 +728,29 @@ describe('session lifecycle and ownership', () => {
     await openSsh();
     client.send({ type: 'disconnect' });
     await client.next('disconnected');
-    await expect.poll(() => shellsClosed()).toBe(1);
-    await settle(200);
+    await expect.poll(() => sshd.events).toContain('connection:closed');
+    // A round trip after the connection closed: a second notice would come before its reply.
+    client.send({ type: 'abort' });
+    await client.next('error');
     expect(client.types().filter((t) => t === 'disconnected')).toHaveLength(1);
   });
 
   it('cancels a connection attempt on disconnect', async () => {
     connectTo(slow);
-    await settle(100);
+    await expect.poll(() => slow.events).toContain('auth:held');
     client.send({ type: 'disconnect' });
     expect((await client.next('disconnected')).reason).toBe('Disconnected by the client');
-    await settle(800); // past the authentication delay
+    await expect.poll(() => slow.events).toContain('connection:closed');
     expect(client.types()).not.toContain('connected');
     expect(slow.events).not.toContain('shell');
   });
 
   it('discards a connection attempt that a newer request superseded', async () => {
     connectTo(slow);
+    await expect.poll(() => slow.events).toContain('auth:held');
     connectTo();
     await client.next('connected');
-    await settle(800); // the first attempt would have completed by now
+    await expect.poll(() => slow.events).toContain('connection:closed');
     expect(client.types().filter((t) => t === 'connected')).toHaveLength(1);
     expect(slow.events).not.toContain('shell');
 
@@ -511,9 +763,9 @@ describe('session lifecycle and ownership', () => {
 
   it('cancels a connection attempt when its socket closes', async () => {
     connectTo(slow);
-    await settle(100);
+    await expect.poll(() => slow.events).toContain('auth:held');
     await client.close();
-    await settle(800);
+    await expect.poll(() => slow.events).toContain('connection:closed');
     expect(slow.events).not.toContain('shell');
 
     // The slot is free for the next client.

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseCommandList } from '../command-parser.js';
+import { parseCommandList } from '../../../shared/command-parser.js';
 
 describe('parseCommandList', () => {
   it('returns empty array for empty string', () => {
@@ -80,6 +80,13 @@ describe('parseCommandList', () => {
     const result = parseCommandList('  echo hello  ');
     expect(result[0].content).toBe('echo hello');
     expect(result[0].raw).toBe('  echo hello  ');
+  });
+
+  it('parses a directive, apart from a comment', () => {
+    const result = parseCommandList('#!require-exit-status\n# a comment\n  #! spaced  ');
+    expect(result[0]).toMatchObject({ type: 'directive', content: 'require-exit-status' });
+    expect(result[1]).toMatchObject({ type: 'comment', content: 'a comment' });
+    expect(result[2]).toMatchObject({ type: 'directive', content: 'spaced' });
   });
 
   it('assigns correct line numbers', () => {

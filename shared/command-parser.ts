@@ -1,5 +1,6 @@
-import type { ParsedCommand } from '../../shared/types.js';
+import type { ParsedCommand } from './types.js';
 
+/** Reads a command list. The server runs what this reads; the client previews the same. */
 export function parseCommandList(content: string): ParsedCommand[] {
   const lines = content.split('\n');
   const commands: ParsedCommand[] = [];
@@ -10,6 +11,8 @@ export function parseCommandList(content: string): ParsedCommand[] {
 
     if (trimmed === '') {
       commands.push({ lineNumber: i + 1, type: 'empty', raw, content: '' });
+    } else if (trimmed.startsWith('#!')) {
+      commands.push({ lineNumber: i + 1, type: 'directive', raw, content: trimmed.slice(2).trim() });
     } else if (trimmed.startsWith('#')) {
       commands.push({ lineNumber: i + 1, type: 'comment', raw, content: trimmed.slice(1).trim() });
     } else if (trimmed.startsWith('*****')) {

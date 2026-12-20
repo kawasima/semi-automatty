@@ -28,6 +28,7 @@ export class PromptDetector {
   private tail = '';
   private quietTimer: ReturnType<typeof setTimeout> | null = null;
   private quiet = true;
+  private unfinished = false;
   /** Called each time output goes quiet. */
   onQuiet: (() => void) | null = null;
 
@@ -40,8 +41,16 @@ export class PromptDetector {
     }
   }
 
-  push(data: string): void {
-    this.tail = (this.tail + data).slice(-TAIL_LIMIT);
+  /**
+   * A chunk of output arrived: `text` is what it showed (see
+   * TerminalStream), possibly nothing, and `unfinished` says whether it ended
+   * inside an escape sequence or a character. Any chunk restarts the quiet
+   * period, whether it showed text or only moved the cursor; and output that
+   * ended unfinished is not at a prompt, however quiet it is.
+   */
+  output(text: string, unfinished = false): void {
+    this.tail = (this.tail + text).slice(-TAIL_LIMIT);
+    this.unfinished = unfinished;
     this.quiet = false;
     if (this.quietTimer) clearTimeout(this.quietTimer);
     this.quietTimer = setTimeout(() => {
@@ -59,7 +68,7 @@ export class PromptDetector {
   /** True when output is quiet and ends with a prompt of this kind. */
   atPrompt(kind: PromptKind = 'shell-prompt'): boolean {
     const pattern = kind === 'shell-prompt' ? this.pattern : PASSWORD_PATTERN;
-    return this.quiet && endsWithPrompt(stripAnsi(this.tail), pattern);
+    return this.quiet && !this.unfinished && endsWithPrompt(this.tail, pattern);
   }
 
   dispose(): void {
@@ -83,14 +92,4 @@ export function endsWithPrompt(text: string, pattern: RegExp): boolean {
     return segments.some((s) => pattern.test(s));
   }
   return false;
-}
-
-export function stripAnsi(s: string): string {
-  return s
-    // CSI sequences: \x1b[ optionally ? > = then digits/semicolons, final letter
-    .replace(/\x1b\[[?>=]?[0-9;]*[a-zA-Z]/g, '')
-    // OSC sequences: \x1b] ... terminated by BEL or ST (content may include ; etc.)
-    .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, '')
-    // Two-character escapes: \x1b followed by a single non-[ non-] char
-    .replace(/\x1b[^[\]]/g, '');
 }

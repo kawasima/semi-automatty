@@ -1,5 +1,6 @@
+import { execFileSync } from 'child_process';
 import { expect } from '@playwright/test';
-import { test, awaitingApproval, createList, createLocalConnection, runList, confirmCommand, confirmBar, commandItem, logList, recordTerminalInput } from './support/app.js';
+import { test, gate, awaitingApproval, createList, createLocalConnection, runList, confirmCommand, confirmBar, commandItem, logList, recordTerminalInput } from './support/app.js';
 
 // Shell output is computed (e.g. $((40+2))), so finding "ok-42" in the log
 // proves the command ran, not merely that its text was typed.
@@ -20,10 +21,31 @@ test('OK approves a command and Skip skips one', async ({ page, request }) => {
   await page.click('#btn-skip');
   await expect(commandItem(page, 'echo skipped-')).toHaveClass(/status-skipped/);
   await expect(page.locator('#btn-finish')).toBeVisible();
-  await expect(logList(page)).toContainText('=== Run finished (exit statuses not checked) ===');
+  await expect(logList(page)).toContainText('=== Run finished (not every exit status was checked) ===');
   await expect(commandItem(page, 'echo ok-').locator('.cmd-outcome')).toHaveText('prompt returned');
   await expect(commandItem(page, 'echo skipped-').locator('.cmd-outcome')).toHaveText('skipped');
   await expect(logList(page)).not.toContainText('skipped-2');
+});
+
+test('a command that exits other than 0 stops the run until the operator decides', async ({ page, request }) => {
+  // zsh reports exit statuses everywhere the tests run; the bash of macOS (3.2) does not.
+  const connection = await createLocalConnection(request, execFileSync('/usr/bin/which', ['zsh'], { encoding: 'utf-8' }).trim());
+  const list = await createList(request, ['#!require-exit-status', 'echo ok-$((40+2))', 'sh -c "exit 3"', 'echo never-$((1+1))'].join('\n'));
+  await runList(page, list, connection);
+
+  await awaitingApproval(page, '$ echo ok-$((40+2))');
+  await page.click('#btn-confirm');
+  await expect(commandItem(page, 'echo ok-').locator('.cmd-outcome')).toHaveText('exit 0');
+
+  await awaitingApproval(page, '$ sh -c "exit 3"');
+  await page.click('#btn-confirm');
+  await expect(page.locator('#unresolved-message')).toHaveText('The command exited with status 3. Carry on with the next command, or stop the run?');
+  await expect(commandItem(page, 'sh -c')).toHaveClass(/status-exit-reported/);
+  await expect(page.locator('#btn-mark-failed')).toBeEnabled();
+  await page.click('#btn-mark-failed');
+  await expect(commandItem(page, 'sh -c').locator('.cmd-outcome')).toHaveText('exit 3, marked failed');
+  await expect(page.locator('#btn-finish')).toBeVisible();
+  await expect(logList(page)).not.toContainText('never-2');
 });
 
 test('Enter approves a command and S skips one', async ({ page, request }) => {
@@ -88,13 +110,16 @@ test('a held Enter approves one command, not the next', async ({ page, request }
 
 test('a session that ends while a command awaits approval leaves nothing to approve', async ({ page, request }) => {
   const connection = await createLocalConnection(request);
-  // The first command kills its own shell shortly after returning.
-  const list = await createList(request, ['(sleep 1; kill -9 $$) &', 'echo orphan-$((3+3))'].join('\n'));
+  // The first command kills its own shell, once the test lets it.
+  const kill = gate();
+  const first = `(while [ ! -e ${kill.path} ]; do sleep 0.01; done; kill -9 $$) &`;
+  const list = await createList(request, [first, 'echo orphan-$((3+3))'].join('\n'));
   await runList(page, list, connection);
 
-  await awaitingApproval(page, '$ (sleep 1; kill -9 $$) &');
+  await awaitingApproval(page, `$ ${first}`);
   await page.keyboard.press('Enter');
   await awaitingApproval(page, '$ echo orphan-$((3+3))');
+  kill.open();
   await expect(logList(page)).toContainText('Session ended: Shell exited by signal 9');
   await expect(confirmBar(page)).toBeHidden();
   await expect(page.locator('#btn-finish')).toBeVisible();
@@ -139,13 +164,17 @@ test('a second click right after Skip does not skip the next command', async ({ 
 
 test('a password request the command stopped making closes, and the password is not sent', async ({ page, request }) => {
   const connection = await createLocalConnection(request);
-  const list = await createList(request, ["printf 'Password: '; sleep 1; echo; echo gave-up", '*****', 'echo next'].join('\n'));
+  // Asks, and gives up without reading once the test lets it.
+  const giveUp = gate();
+  const asking = `printf 'Password: '; while [ ! -e ${giveUp.path} ]; do sleep 0.01; done; echo; echo gave-up`;
+  const list = await createList(request, [asking, '*****', 'echo next'].join('\n'));
   await runList(page, list, connection);
 
-  await awaitingApproval(page, "$ printf 'Password: '; sleep 1; echo; echo gave-up");
+  await awaitingApproval(page, `$ ${asking}`);
   await page.click('#btn-confirm');
   await expect(page.locator('#password-field')).toBeVisible();
   await page.fill('#password-field', 'hunter2');
+  giveUp.open();
   await expect(logList(page)).toContainText('Decision withdrawn: the command is no longer asking for the password');
   await expect(page.locator('#password-field')).toBeHidden();
   await expect(page.locator('#password-field')).toHaveValue('');

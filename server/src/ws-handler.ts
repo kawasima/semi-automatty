@@ -6,6 +6,8 @@ import { SSHManager } from './ssh-manager.js';
 import { LocalShell } from './local-shell.js';
 import { CommandOrchestrator } from './command-orchestrator.js';
 import { PromptDetector } from './prompt-detector.js';
+import { ExitStatusReader } from './exit-status.js';
+import { TerminalStream } from './terminal-stream.js';
 import { Logger } from './logger.js';
 import { getConnection, getList, setHostKey } from './db.js';
 import { clientMessage, isOwnOrigin } from './input.js';
@@ -49,7 +51,7 @@ const ROWS = 24;
 /** Control messages and keystrokes are small; a paste is the largest. */
 const MAX_MESSAGE_BYTES = 64 * 1024;
 
-export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: number } = {}): void {
+export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: number; quietMs?: number } = {}): void {
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
 
   httpServer.on('upgrade', (req: IncomingMessage, socket, head) => {
@@ -106,6 +108,8 @@ export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: 
     });
     let detector: PromptDetector | null = null;
     let shell: ShellProvider | null = null;
+    /** Set once a shell that reports exit statuses has started. */
+    let exitStatus: ExitStatusReader | null = null;
     /** Why the attempt was refused, when the reason is ours and not the SSH library's. */
     let refused: string | null = null;
 
@@ -113,18 +117,25 @@ export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: 
       const saved = msg.connection === 'local' ? null : getConnection(msg.connection);
       if (msg.connection !== 'local' && !saved) throw new Error('No such connection');
       // Validates the prompt pattern before anything is opened.
-      detector = new PromptDetector(saved?.promptPattern);
+      detector = new PromptDetector(saved?.promptPattern, options.quietMs);
       const prompt = detector;
+      // The one reader of the shell's output: chunks are cut anywhere, and
+      // only a reader that keeps what a chunk left unfinished reads them right.
+      const output = new TerminalStream();
 
       const onData = (data: Buffer) => {
         if (!current()) return;
         // Terminal data goes out from the first byte: the browser's
         // terminal exists before it asks to connect.
         if (owner.readyState === WebSocket.OPEN) owner.send(data, { binary: true });
-        const text = data.toString('utf-8');
-        const clean = cleanForLog(text);
-        if (clean.trim()) logger.log('output', clean);
-        prompt.push(text);
+        let shown = '';
+        for (const piece of output.push(data)) {
+          if (piece.kind === 'osc') exitStatus?.push(piece.payload);
+          else shown += piece.text;
+        }
+        const logged = forLog(shown);
+        if (logged.trim()) logger.log('output', logged);
+        prompt.output(shown, output.unfinished);
       };
       const onClose = (reason: string) => {
         console.log(`[shell] Connection closed: ${reason}`);
@@ -141,6 +152,9 @@ export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: 
         const local = new LocalShell(onData, onClose, onError);
         shell = local;
         local.start(saved?.shellPath, saved?.workingDir, COLS, ROWS);
+        // Assigned before any output arrives: node-pty delivers it on a later turn.
+        const nonce = local.exitStatusNonce;
+        if (nonce) exitStatus = new ExitStatusReader(nonce);
       } else {
         const ssh = new SSHManager(onData, onClose, onError);
         shell = ssh;
@@ -175,6 +189,7 @@ export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: 
         shell,
         orchestrator: new CommandOrchestrator(shell, detector, (out) => current() && send(owner, out), logger, {
           promptTimeoutMs: options.promptTimeoutMs,
+          exitStatus,
         }),
         logger,
       };
@@ -214,7 +229,7 @@ export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: 
         // Keystrokes. Only the owner's reach the shell, and none while a
         // typed command awaits approval: what runs must be what was approved.
         const session = ownSession();
-        if (session?.orchestrator.acceptsTerminalInput()) session.shell.write(toBuffer(raw));
+        session?.orchestrator.terminalInput(toBuffer(raw));
         return;
       }
 
@@ -301,16 +316,7 @@ function toBuffer(raw: RawData): Buffer {
   return Buffer.from(raw);
 }
 
-/** Terminal output as plain text for the log (ANSI/VT sequences removed). */
-function cleanForLog(text: string): string {
-  return text
-    .replace(/\x1b\[[0-9;?>=]*[a-zA-Z~]/g, '') // CSI sequences (incl. private modes like \x1b[>4;1m)
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '') // OSC sequences
-    .replace(/\x1b[()][0-9A-B]/g, '') // character set selection
-    .replace(/\x1b[>=<#]/g, '') // keypad/ANSI mode
-    .replace(/\x1b\x1b/g, '') // double ESC
-    .replace(/\x1b./g, '') // any remaining 2-byte ESC sequences
-    .replace(/[\x00-\x08\x0e-\x1f\x7f]/g, '') // control chars (keep \t \n \r)
-    .replace(/\r\n/g, '\n') // normalize line endings
-    .replace(/\r/g, '');
+/** Text the terminal showed (see TerminalStream), with line endings as the log keeps them. */
+function forLog(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(/\r/g, '');
 }
