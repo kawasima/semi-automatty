@@ -41,10 +41,12 @@ function setup(promptPattern?: string, exitStatus: ExitStatusReader | null = nul
   const stream = new TerminalStream();
   /** Shell output, read as the session reads it, followed by the quiet period that lets it be judged. */
   const output = (text: string) => {
+    let shown = '';
     for (const piece of stream.push(Buffer.from(text))) {
       if (piece.kind === 'osc') exitStatus?.push(piece.payload);
-      else detector.push(piece.text);
+      else shown += piece.text;
     }
+    detector.output(shown, stream.unfinished);
     vi.advanceTimersByTime(QUIET_MS);
   };
   const of = <T extends ServerMessage['type']>(type: T) =>
@@ -70,19 +72,50 @@ describe('CommandOrchestrator', () => {
       const { orchestrator, shell, detector, of } = setup();
       orchestrator.start('echo hello');
       expect(orchestrator.currentPhase).toBe('running');
-      detector.push('$ ');
+      detector.output('$ ');
       expect(shell.typed()).toEqual([]); // still arriving
       vi.advanceTimersByTime(QUIET_MS);
       expect(shell.typed()).toContain('echo hello');
       expect(of('prompt-confirm')).toHaveLength(1);
     });
 
+    it('counts output that only moves the cursor as output, not as quiet', () => {
+      const { orchestrator, shell, detector } = setup();
+      orchestrator.start('echo hello');
+      detector.output('$ ');
+      vi.advanceTimersByTime(QUIET_MS - 10);
+      detector.output('');
+      vi.advanceTimersByTime(QUIET_MS - 10);
+      expect(shell.typed()).toEqual([]);
+      vi.advanceTimersByTime(10);
+      expect(shell.typed()).toEqual(['echo hello']);
+    });
+
+    it('does not take a prompt for one while the output ends inside a sequence', () => {
+      const { orchestrator, shell, output } = setup();
+      orchestrator.start('echo hello');
+      output('$ \x1b[');
+      expect(shell.typed()).toEqual([]);
+      output('K');
+      expect(shell.typed()).toEqual(['echo hello']);
+    });
+
+    it('does not take a prompt from before the operator pressed Enter', () => {
+      const { orchestrator, shell, output } = setup();
+      output('$ ');
+      orchestrator.terminalInput(Buffer.from('make\r'));
+      orchestrator.start('echo hello');
+      expect(shell.typed()).toEqual([]);
+      output('make\r\nbuilding\r\n$ ');
+      expect(shell.typed()).toEqual(['echo hello']);
+    });
+
     it('does not take a prompt-like line for the prompt while more output follows', () => {
       const { orchestrator, shell, detector } = setup();
       orchestrator.start('echo hello');
-      detector.push('$ ');
+      detector.output('$ ');
       vi.advanceTimersByTime(QUIET_MS - 10);
-      detector.push('Last login: today\n');
+      detector.output('Last login: today\n');
       vi.advanceTimersByTime(QUIET_MS);
       expect(shell.typed()).toEqual([]);
     });
@@ -560,7 +593,7 @@ describe('CommandOrchestrator', () => {
         const t = started(LIST);
         const prompt = asked(t);
         t.shell.write.mockClear();
-        t.detector.push('\r\nsudo: timed out reading password\r\n$ '); // not quiet yet
+        t.detector.output('\r\nsudo: timed out reading password\r\n$ '); // not quiet yet
         t.orchestrator.confirmPassword(prompt.step, 'secret');
         expect(t.shell.sent()).toEqual([]);
         expect(t.of('decision-withdrawn')).toHaveLength(1);

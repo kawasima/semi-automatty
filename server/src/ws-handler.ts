@@ -128,15 +128,14 @@ export function setupWebSocket(httpServer: Server, options: { promptTimeoutMs?: 
         // Terminal data goes out from the first byte: the browser's
         // terminal exists before it asks to connect.
         if (owner.readyState === WebSocket.OPEN) owner.send(data, { binary: true });
+        let shown = '';
         for (const piece of output.push(data)) {
-          if (piece.kind === 'osc') {
-            exitStatus?.push(piece.payload);
-            continue;
-          }
-          const logged = forLog(piece.text);
-          if (logged.trim()) logger.log('output', logged);
-          prompt.push(piece.text);
+          if (piece.kind === 'osc') exitStatus?.push(piece.payload);
+          else shown += piece.text;
         }
+        const logged = forLog(shown);
+        if (logged.trim()) logger.log('output', logged);
+        prompt.output(shown, output.unfinished);
       };
       const onClose = (reason: string) => {
         console.log(`[shell] Connection closed: ${reason}`);

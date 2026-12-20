@@ -23,7 +23,8 @@ import path from 'path';
 // - fish takes it as an --init-command, which runs after the operator's
 //   configuration.
 // - bash reads a startup file of ours in place of ~/.bashrc, which reads the
-//   system's and the operator's first, as bash would have.
+//   operator's first. bash reads the system's file (/etc/bash.bashrc, where
+//   it is built to) before it either way.
 // - zsh reads .zshenv from a ZDOTDIR of ours. Ours hands ZDOTDIR back before
 //   anything else, then reads the operator's .zshenv: every file zsh reads
 //   after that is the operator's, read with their ZDOTDIR.
@@ -94,18 +95,27 @@ function posixHook(nonce: string): string {
   return `__semi_automatty_status() { printf '\\033]${STATUS_OSC};${nonce};%s\\007' "$?"; }`;
 }
 
+/**
+ * Lines that end a startup file of ours with the status the operator's file
+ * left, as if ours had not run after it: the first prompt's hooks, and the
+ * files read next, see that status.
+ */
+const KEEP_STATUS = '__semi_automatty_status_left=$?';
+const RESTORE_STATUS = [
+  '__semi_automatty_restore() { local __semi_automatty_s=$__semi_automatty_status_left; unset __semi_automatty_status_left; unset -f __semi_automatty_restore; return "$__semi_automatty_s"; }',
+  '__semi_automatty_restore',
+];
+
 function bashStartup(nonce: string): string {
   return [
-    // What bash reads when no startup file is named: the system's file, where
-    // it is built to read one (Debian, Ubuntu, Arch; there the file exists),
-    // then ~/.bashrc.
-    'if [ -f /etc/bash.bashrc ]; then . /etc/bash.bashrc; fi',
     'if [ -f ~/.bashrc ]; then . ~/.bashrc; fi',
+    KEEP_STATUS,
     // A string PROMPT_COMMAND becomes the array's first element and runs as before.
     'if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then',
     `  ${posixHook(nonce)}`,
     '  { PROMPT_COMMAND+=(__semi_automatty_status); } 2>/dev/null',
     'fi',
+    ...RESTORE_STATUS,
     '',
   ].join('\n');
 }
@@ -123,8 +133,10 @@ function zshEnv(env: NodeJS.ProcessEnv, nonce: string): string {
   return [
     own === undefined ? 'unset ZDOTDIR' : `ZDOTDIR=${shellQuote(own)}`,
     `if [ -f "\${ZDOTDIR:-$HOME}/.zshenv" ]; then . "\${ZDOTDIR:-$HOME}/.zshenv"; fi`,
+    KEEP_STATUS,
     posixHook(nonce),
     'precmd_functions+=(__semi_automatty_status)',
+    ...RESTORE_STATUS,
     '',
   ].join('\n');
 }

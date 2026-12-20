@@ -57,3 +57,30 @@ describe('TerminalStream', () => {
     expect(read([Buffer.from(`${long}a\x1b]6973;ab;0\x07`)])).toEqual({ text: 'a', osc: ['6973;ab;0'] });
   });
 });
+
+describe('TerminalStream.unfinished', () => {
+  /** Whether the stream holds something unfinished after each of `chunks`. */
+  const after = (...chunks: (string | number[])[]) => {
+    const stream = new TerminalStream();
+    return chunks.map((c) => {
+      stream.push(Buffer.from(c));
+      return stream.unfinished;
+    });
+  };
+  const SMILE = [...Buffer.from('😀')];
+
+  it('is set inside an escape sequence or an OSC string, and cleared at its end', () => {
+    expect(after('$ \x1b', '[', 'K')).toEqual([true, true, false]);
+    expect(after('\x1b]0;t', '\x1b', '\\')).toEqual([true, true, false]);
+  });
+
+  it('is set inside a character, however its bytes are cut', () => {
+    expect(after(SMILE.slice(0, 1), SMILE.slice(1, 2), SMILE.slice(2))).toEqual([true, true, false]);
+    expect(after(SMILE.slice(0, 3), SMILE.slice(3))).toEqual([true, false]);
+    expect(after([...Buffer.from('é')].slice(0, 1), [...Buffer.from('é')].slice(1))).toEqual([true, false]);
+  });
+
+  it('is clear between pieces', () => {
+    expect(after('$ ', '\x1b[0m', '日本')).toEqual([false, false, false]);
+  });
+});

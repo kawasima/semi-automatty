@@ -7,6 +7,8 @@ import http from 'http';
 import type { ConnectionInput } from '../../../shared/types.js';
 import { startApp, SessionClient, saveConnection, type AppHarness } from './support/app-harness.js';
 import { startTestSshServer, type TestSshServer } from './support/test-ssh-server.js';
+import pty from 'node-pty';
+import { shellIntegration } from '../shell-integration.js';
 import { deleteConnection, getConnection, setHostKey, updateConnection } from '../db.js';
 
 // End-to-end session flow over the real WebSocket protocol, against a real
@@ -93,6 +95,33 @@ function bashReports(bashPath: string): boolean {
   return major > 5 || (major === 5 && minor >= 1);
 }
 
+/**
+ * The trace of what `shellPath` runs from its startup files (-x), with
+ * `args` before it and `env` added: the commands traced, in order.
+ */
+function startupTrace(shellPath: string, args: string[], env: Record<string, string> = {}): Promise<string[]> {
+  return new Promise((resolve) => {
+    let out = '';
+    const term = pty.spawn(shellPath, [...args, '-x'], {
+      cols: 200, rows: 24, cwd: os.tmpdir(),
+      env: { ...process.env, ...env, PS4: '+trace+ ' },
+    });
+    term.onData((d) => {
+      out += d;
+      // fish 4 asks what the terminal is; the others never do.
+      if (/\x1b\[0?c/.test(d)) term.write('\x1b[?62;22c');
+    });
+    // bash repeats PS4's first character for each level of sourcing: a file
+    // ours sources is one level deeper. The commands are what is compared.
+    term.onExit(() => resolve(out.split(/\r?\n/).flatMap((l) => {
+      const m = /^\++trace\+ (.*)$/.exec(l);
+      return m ? [m[1]] : [];
+    })));
+    // Read once the startup files have run: the shell exits at its first prompt.
+    term.write('exit\r');
+  });
+}
+
 describe('exit statuses from a real shell', () => {
   // On CI every one of these must be there; elsewhere a missing shell is skipped.
   const shells = (['bash', 'zsh', 'fish'] as const).map((name) => ({ name, path: which(name) }));
@@ -157,15 +186,18 @@ describe('exit statuses from a real shell', () => {
   }
 
   describe.each(shells)('$name', ({ name, path: shellPath }) => {
-    const missing = !shellPath;
-    const reports = !!shellPath && (name !== 'bash' || bashReports(shellPath));
+    // Two separate questions. A shell that is not installed is skipped here
+    // and fails on CI (connection() throws). Of an installed one, the shell
+    // itself says whether it reports; a missing one is taken to, so that
+    // every test of it runs, and fails, on CI.
+    const skipMissing = !shellPath && !process.env.CI;
+    const reports = !shellPath || name !== 'bash' || bashReports(shellPath);
     const connection = () => {
       if (!shellPath) throw new Error(`${name} is not installed`);
       return saveConnection({ connectionType: 'local', shellPath, workingDir: os.tmpdir() });
     };
-    const runs = missing ? !process.env.CI : true;
 
-    it.skipIf(!runs || !reports)('completes on exit 0 and stops on another status', async () => {
+    it.skipIf(skipMissing || !reports)('completes on exit 0 and stops on another status', async () => {
       await openSession(connection());
       client.start(['#!require-exit-status', 'echo rc-$FROM_RC', 'sh -c "exit 3"', 'echo never-run'].join('\n'));
 
@@ -184,7 +216,7 @@ describe('exit statuses from a real shell', () => {
       expect(client.loggedOutput()).not.toContain('never-run\n');
     });
 
-    it.skipIf(!runs || !reports)('gives the operator\'s prompt hooks the pipeline statuses they would have had', async () => {
+    it.skipIf(skipMissing || !reports)('gives the operator\'s prompt hooks the pipeline statuses they would have had', async () => {
       await openSession(connection());
       client.start(name === 'fish'
         // Quoted: fish joins a list with spaces only in quotes.
@@ -195,7 +227,7 @@ describe('exit statuses from a real shell', () => {
       expect(client.loggedOutput()).toContain('seen-1 0');
     });
 
-    it.skipIf(!runs || !reports)('leaves no trace of itself in the output or the environment', async () => {
+    it.skipIf(skipMissing || !reports)('leaves no trace of itself in the output or the environment', async () => {
       await openSession(connection());
       client.start(name === 'fish'
         ? 'echo zdot-(set -q ZDOTDIR; and echo set; or echo unset)'
@@ -211,7 +243,7 @@ describe('exit statuses from a real shell', () => {
       expect(client.loggedOutput()).not.toMatch(/6973/);
     });
 
-    it.skipIf(!runs || !reports || name !== 'zsh')('reports and puts ZDOTDIR back when the operator turns off the startup files after .zshenv', async () => {
+    it.skipIf(skipMissing || !reports || name !== 'zsh')('reports and puts ZDOTDIR back when the operator turns off the startup files after .zshenv', async () => {
       fs.appendFileSync(path.join(home, '.zshenv'), 'unsetopt RCS\n');
       await openSession(connection());
       client.start(['#!require-exit-status', 'echo zdot-${ZDOTDIR:-unset} rc-${FROM_RC:-none}', 'f() { return 1000 }; f'].join('\n'));
@@ -221,7 +253,26 @@ describe('exit statuses from a real shell', () => {
       expect(await client.next('prompt-exit-status')).toMatchObject({ exitStatus: 1000 });
     });
 
-    it.skipIf(!runs || reports)('says so, and refuses a list that requires them, when the shell does not report them', async () => {
+    it.skipIf(skipMissing || name === 'fish')('reads the system\'s and the operator\'s startup files once each, as the shell alone does', async () => {
+      if (!shellPath) throw new Error(`${name} is not installed`);
+      // The shell traces every command of its startup files (-x) with PS4 as
+      // the prefix. Without and with the hook, the traces differ only in
+      // the lines of ours.
+      const ours = /__semi_automatty|BASH_VERSINFO|PROMPT_COMMAND\+=|precmd_functions\+=|\.bashrc|\.zshenv|ZDOTDIR/;
+      const plain = await startupTrace(shellPath, []);
+      const integration = shellIntegration(shellPath, process.env)!;
+      try {
+        const hooked = await startupTrace(shellPath, integration.args, integration.env);
+        // A `return` right after a line of ours is the end of a function of ours.
+        const theirs = (trace: string[]) => trace.filter((line, i) => !ours.test(line) && !(/^return -?\d+$/.test(line) && ours.test(trace[i - 1] ?? '')));
+        expect(theirs(hooked)).toEqual(theirs(plain));
+        expect(plain.length).toBeGreaterThan(0);
+      } finally {
+        integration.dispose();
+      }
+    });
+
+    it.skipIf(skipMissing || reports)('says so, and refuses a list that requires them, when the shell does not report them', async () => {
       await openSession(connection());
       client.start(['#!require-exit-status', 'echo never-run'].join('\n'));
       expect((await client.next('error')).message).toMatch(/requires exit statuses, and the shell did not report/);

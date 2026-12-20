@@ -141,7 +141,7 @@ export class CommandOrchestrator {
    */
   terminalInput(data: Buffer): void {
     if (!this.acceptsTerminalInput()) return;
-    if (data.includes(0x0d) || data.includes(0x0a)) this.exitStatus?.reset();
+    if (data.includes(0x0d) || data.includes(0x0a)) this.forgetObservations();
     this.shell.write(data);
   }
 
@@ -248,10 +248,20 @@ export class CommandOrchestrator {
     if (this.state.kind !== 'finished') this.state = { kind: 'finished', phase: 'aborted' };
   }
 
-  /** Watches command `index` for its next prompt, from what the shell prints next. */
-  private watch(index: number): void {
+  /**
+   * The prompt on screen and the status reported before it are two
+   * observations of one state of the shell, and Enter (the run's or the
+   * operator's) ends that state: both are forgotten together, and only what
+   * the shell shows next counts for either.
+   */
+  private forgetObservations(): void {
     this.detector.reset();
     this.exitStatus?.reset();
+  }
+
+  /** Watches command `index` for its next prompt, from what the shell prints next. */
+  private watch(index: number): void {
+    this.forgetObservations();
     this.statuses[index] = 'executing';
     this.state = { kind: 'executing', index, timer: this.promptTimer(index) };
     this.broadcastState();

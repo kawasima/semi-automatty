@@ -45,6 +45,13 @@ export class TerminalStream {
   private state: State = 'ground';
   private osc = '';
   private oscTooLong = false;
+  /** The UTF-8 character the last chunk ended inside of. */
+  private partialChar: PartialChar | null = null;
+
+  /** Whether the output so far ends inside an escape sequence or a character. */
+  get unfinished(): boolean {
+    return this.state !== 'ground' || this.partialChar !== null;
+  }
 
   /** The pieces `data` completes, in the order the terminal would meet them. */
   push(data: Buffer): Piece[] {
@@ -54,6 +61,7 @@ export class TerminalStream {
       if (text) pieces.push({ kind: 'text', text });
       text = '';
     };
+    this.partialChar = partialChar(data, this.partialChar);
     for (const ch of this.decoder.write(data)) {
       switch (this.state) {
         case 'ground':
@@ -141,4 +149,28 @@ function shown(ch: string): boolean {
   if (ch === '\t' || ch === '\n' || ch === '\r') return true;
   const code = ch.codePointAt(0)!;
   return !(code < 0x20 || code === 0x7f || (code >= 0x80 && code < 0xa0));
+}
+
+interface PartialChar {
+  have: number;
+  need: number;
+}
+
+/**
+ * The UTF-8 character `data` ends inside of, if any, given the one the chunk
+ * before ended inside of. The decoder keeps those bytes; this only says so.
+ */
+function partialChar(data: Buffer, before: PartialChar | null): PartialChar | null {
+  for (let back = 1; back <= Math.min(3, data.length); back++) {
+    const byte = data[data.length - back];
+    if ((byte & 0xc0) === 0x80) continue; // a continuation byte: the lead is further back
+    const need = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+    return back < need ? { have: back, need } : null;
+  }
+  // Only continuation bytes: they go on with the character the last chunk ended inside of.
+  if (before && data.length <= 3) {
+    const have = before.have + data.length;
+    return have < before.need ? { have, need: before.need } : null;
+  }
+  return null;
 }
