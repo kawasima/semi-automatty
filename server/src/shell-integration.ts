@@ -132,7 +132,9 @@ function zshEnv(env: NodeJS.ProcessEnv, nonce: string): string {
   const own = env.ZDOTDIR;
   return [
     own === undefined ? 'unset ZDOTDIR' : `ZDOTDIR=${shellQuote(own)}`,
-    `if [ -f "\${ZDOTDIR:-$HOME}/.zshenv" ]; then . "\${ZDOTDIR:-$HOME}/.zshenv"; fi`,
+    // zsh reads $ZDOTDIR/.zshenv if ZDOTDIR is set, even to nothing, and
+    // $HOME/.zshenv only if it is not: so does this.
+    `if [ -f "\${ZDOTDIR-$HOME}/.zshenv" ]; then . "\${ZDOTDIR-$HOME}/.zshenv"; fi`,
     KEEP_STATUS,
     posixHook(nonce),
     'precmd_functions+=(__semi_automatty_status)',

@@ -1,5 +1,3 @@
-import { StringDecoder } from 'string_decoder';
-
 // Reads a shell's output, as a terminal does, into the text it shows and the
 // OSC strings it carries.
 //
@@ -7,7 +5,9 @@ import { StringDecoder } from 'string_decoder';
 // an escape sequence, inside an OSC string. What a chunk ends in the middle
 // of is kept until the next one completes it, so a reader of the text never
 // sees half a character or half a sequence, and an OSC string is handed over
-// whole or not at all.
+// whole or not at all. The bytes of a character a chunk ends inside of are
+// held here, and only here: what is held is what is unfinished. Bytes that
+// cannot begin a character are not held; decoding gives U+FFFD for them.
 //
 // Escape sequences other than OSC strings (cursor movement, colours, modes,
 // DCS and the like) are consumed and dropped: they change how the text is
@@ -41,16 +41,15 @@ const CANCEL = new Set(['\x18', '\x1a']);
 const OSC_MAX = 4096;
 
 export class TerminalStream {
-  private readonly decoder = new StringDecoder('utf8');
   private state: State = 'ground';
   private osc = '';
   private oscTooLong = false;
-  /** The UTF-8 character the last chunk ended inside of. */
-  private partialChar: PartialChar | null = null;
+  /** The first bytes of a character the output so far ends inside of. */
+  private heldBytes: Buffer = Buffer.alloc(0);
 
   /** Whether the output so far ends inside an escape sequence or a character. */
   get unfinished(): boolean {
-    return this.state !== 'ground' || this.partialChar !== null;
+    return this.state !== 'ground' || this.heldBytes.length > 0;
   }
 
   /** The pieces `data` completes, in the order the terminal would meet them. */
@@ -61,8 +60,10 @@ export class TerminalStream {
       if (text) pieces.push({ kind: 'text', text });
       text = '';
     };
-    this.partialChar = partialChar(data, this.partialChar);
-    for (const ch of this.decoder.write(data)) {
+    const bytes = this.heldBytes.length > 0 ? Buffer.concat([this.heldBytes, data]) : data;
+    const end = bytes.length - unfinishedCharLength(bytes);
+    this.heldBytes = Buffer.from(bytes.subarray(end));
+    for (const ch of bytes.toString('utf8', 0, end)) {
       switch (this.state) {
         case 'ground':
           if (ch === ESC) this.state = 'escape';
@@ -151,26 +152,18 @@ function shown(ch: string): boolean {
   return !(code < 0x20 || code === 0x7f || (code >= 0x80 && code < 0xa0));
 }
 
-interface PartialChar {
-  have: number;
-  need: number;
-}
-
 /**
- * The UTF-8 character `data` ends inside of, if any, given the one the chunk
- * before ended inside of. The decoder keeps those bytes; this only says so.
+ * How many bytes at the end of `bytes` begin a UTF-8 character that is not
+ * complete yet: a lead byte (C2-F4) followed by fewer continuation bytes than
+ * it calls for. 0 when the bytes end with a complete character, or with
+ * bytes no character continues from.
  */
-function partialChar(data: Buffer, before: PartialChar | null): PartialChar | null {
-  for (let back = 1; back <= Math.min(3, data.length); back++) {
-    const byte = data[data.length - back];
-    if ((byte & 0xc0) === 0x80) continue; // a continuation byte: the lead is further back
-    const need = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
-    return back < need ? { have: back, need } : null;
+function unfinishedCharLength(bytes: Buffer): number {
+  for (let back = 1; back <= Math.min(3, bytes.length); back++) {
+    const byte = bytes[bytes.length - back];
+    if (byte >= 0x80 && byte <= 0xbf) continue; // a continuation byte: the lead is further back
+    const need = byte >= 0xc2 && byte <= 0xdf ? 2 : byte >= 0xe0 && byte <= 0xef ? 3 : byte >= 0xf0 && byte <= 0xf4 ? 4 : 0;
+    return back < need ? back : 0;
   }
-  // Only continuation bytes: they go on with the character the last chunk ended inside of.
-  if (before && data.length <= 3) {
-    const have = before.have + data.length;
-    return have < before.need ? { have, need: before.need } : null;
-  }
-  return null;
+  return 0;
 }

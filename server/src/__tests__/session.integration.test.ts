@@ -97,14 +97,14 @@ function bashReports(bashPath: string): boolean {
 
 /**
  * The trace of what `shellPath` runs from its startup files (-x), with
- * `args` before it and `env` added: the commands traced, in order.
+ * `args` before it, in `env`: the commands traced, in order.
  */
-function startupTrace(shellPath: string, args: string[], env: Record<string, string> = {}): Promise<string[]> {
+function startupTrace(shellPath: string, args: string[], env: NodeJS.ProcessEnv): Promise<string[]> {
   return new Promise((resolve) => {
     let out = '';
     const term = pty.spawn(shellPath, [...args, '-x'], {
       cols: 200, rows: 24, cwd: os.tmpdir(),
-      env: { ...process.env, ...env, PS4: '+trace+ ' },
+      env: { ...env, PS4: '+trace+ ' } as Record<string, string>,
     });
     term.onData((d) => {
       out += d;
@@ -253,16 +253,27 @@ describe('exit statuses from a real shell', () => {
       expect(await client.next('prompt-exit-status')).toMatchObject({ exitStatus: 1000 });
     });
 
-    it.skipIf(skipMissing || name === 'fish')('reads the system\'s and the operator\'s startup files once each, as the shell alone does', async () => {
+    // zsh looks for its files in ZDOTDIR if it is set, even to nothing, and in HOME if not.
+    const zdotdirs = name === 'zsh' ? [undefined, '', 'own'] as const : [undefined] as const;
+    it.skipIf(skipMissing || name === 'fish').each(zdotdirs)('reads the system\'s and the operator\'s startup files once each, as the shell alone does (ZDOTDIR %s)', async (zdotdir) => {
       if (!shellPath) throw new Error(`${name} is not installed`);
+      if (zdotdir === 'own') {
+        const own = path.join(home, 'zdot');
+        fs.mkdirSync(own);
+        fs.writeFileSync(path.join(own, '.zshenv'), 'export FROM_OWN_ZDOTDIR=1\nskip_global_compinit=1\n');
+        fs.writeFileSync(path.join(own, '.zshrc'), 'export OWN_RC=1\n');
+      }
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      if (zdotdir === 'own') env.ZDOTDIR = path.join(home, 'zdot');
+      else if (zdotdir === '') env.ZDOTDIR = '';
       // The shell traces every command of its startup files (-x) with PS4 as
       // the prefix. Without and with the hook, the traces differ only in
       // the lines of ours.
       const ours = new RegExp(`__semi_automatty|BASH_VERSINFO|PROMPT_COMMAND\\+=|precmd_functions\\+=|\\.bashrc|\\.zshenv|ZDOTDIR|\\]${STATUS_OSC};`);
-      const plain = await startupTrace(shellPath, []);
-      const integration = shellIntegration(shellPath, process.env)!;
+      const plain = await startupTrace(shellPath, [], env);
+      const integration = shellIntegration(shellPath, env)!;
       try {
-        const hooked = await startupTrace(shellPath, integration.args, integration.env);
+        const hooked = await startupTrace(shellPath, integration.args, { ...env, ...integration.env });
         // A `return` right after a line of ours is the end of a function of ours.
         const theirs = (trace: string[]) => trace.filter((line, i) => !ours.test(line) && !(/^return -?\d+$/.test(line) && ours.test(trace[i - 1] ?? '')));
         expect(theirs(hooked)).toEqual(theirs(plain));

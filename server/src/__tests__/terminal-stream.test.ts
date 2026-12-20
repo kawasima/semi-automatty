@@ -23,14 +23,19 @@ function everyCut(bytes: Buffer): Buffer[][] {
 }
 
 describe('TerminalStream', () => {
-  // Each kind of sequence a shell writes, and characters of two, three and four bytes.
-  const SAMPLE = Buffer.from(
-    'é\x1b[1;32mgrün\x1b[0m\r\n' +
-      '\x1b]0;title\x07\x1b]6973;ab;-12\x1b\\' +
-      '\x1b(B\x1b=\x1bP1$r\x1b\\日本\x1b[?2004h' +
-      '😀$ ',
-  );
-  const EXPECTED = { text: 'égrün\r\n日本😀$ ', osc: ['0;title', '6973;ab;-12'] };
+  // Each kind of sequence a shell writes, characters of two, three and four
+  // bytes, and bytes that are not UTF-8: one that begins no character, and a
+  // lead byte that no continuation byte follows.
+  const SAMPLE = Buffer.concat([
+    Buffer.from(
+      'é\x1b[1;32mgrün\x1b[0m\r\n' +
+        '\x1b]0;title\x07\x1b]6973;ab;-12\x1b\\' +
+        '\x1b(B\x1b=\x1bP1$r\x1b\\日本\x1b[?2004h',
+    ),
+    Buffer.from([0xff, 0xe0, 0x41]),
+    Buffer.from('😀$ '),
+  ]);
+  const EXPECTED = { text: 'égrün\r\n日本\ufffd\ufffdA😀$ ', osc: ['0;title', '6973;ab;-12'] };
 
   it('separates the text from the OSC strings and drops the other sequences', () => {
     expect(read([SAMPLE])).toEqual(EXPECTED);
@@ -78,6 +83,11 @@ describe('TerminalStream.unfinished', () => {
     expect(after(SMILE.slice(0, 1), SMILE.slice(1, 2), SMILE.slice(2))).toEqual([true, true, false]);
     expect(after(SMILE.slice(0, 3), SMILE.slice(3))).toEqual([true, false]);
     expect(after([...Buffer.from('é')].slice(0, 1), [...Buffer.from('é')].slice(1))).toEqual([true, false]);
+  });
+
+  it('is clear after bytes that begin no character, which decode to U+FFFD at once', () => {
+    for (const byte of [0xff, 0xf8, 0xf5, 0xc0, 0x80]) expect(after([byte])).toEqual([false]);
+    expect(after([0xe0], 'A')).toEqual([true, false]);
   });
 
   it('is clear between pieces', () => {
