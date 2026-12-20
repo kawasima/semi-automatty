@@ -282,10 +282,18 @@ describe('exit statuses from a real shell', () => {
       // the prefix. Without and with the hook, the traces differ only in
       // the lines of ours.
       const ours = new RegExp(`__semi_automatty|BASH_VERSINFO|PROMPT_COMMAND\\+=|precmd_functions\\+=|\\.bashrc|\\.zshenv|ZDOTDIR|\\]${STATUS_OSC};`);
-      const plain = await startupTrace(shellPath, [], env);
       const integration = shellIntegration(shellPath, env)!;
       try {
         const hooked = await startupTrace(shellPath, integration.args, { ...env, ...integration.env });
+        if (zdotdir === '') {
+          // zsh reads no $HOME/.zshenv when ZDOTDIR is empty. Compared with
+          // the shell alone, it would offer the new-user wizard here, which
+          // ours keeps it from (see shell-integration.ts), so the traces
+          // are not compared whole.
+          expect(hooked).not.toContain('export FROM_ENV=zshenv');
+          return;
+        }
+        const plain = await startupTrace(shellPath, [], env);
         // A `return` right after a line of ours is the end of a function of ours.
         const theirs = (trace: string[]) => trace.filter((line, i) => !ours.test(line) && !(/^return -?\d+$/.test(line) && ours.test(trace[i - 1] ?? '')));
         expect(theirs(hooked)).toEqual(theirs(plain));

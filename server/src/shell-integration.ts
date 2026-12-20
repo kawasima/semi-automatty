@@ -127,6 +127,11 @@ function bashStartup(nonce: string): string {
  * would have, so zsh goes on to read the rest from wherever that leaves
  * ZDOTDIR. Should the system's file turn off startup files, ours is not read:
  * ZDOTDIR stays ours and the shell reports nothing, which the run sees.
+ *
+ * Two things zsh does before it reads ours see ZDOTDIR as ours, and this
+ * cannot change: /etc/zshenv runs with it, and the new-user wizard
+ * (zsh/newuser), which zsh offers when ZDOTDIR or HOME holds none of its
+ * startup files, finds ours and is not offered.
  */
 function zshEnv(env: NodeJS.ProcessEnv, nonce: string): string {
   const own = env.ZDOTDIR;
