@@ -8,7 +8,7 @@ import type { ConnectionInput } from '../../../shared/types.js';
 import { startApp, SessionClient, saveConnection, type AppHarness } from './support/app-harness.js';
 import { startTestSshServer, type TestSshServer } from './support/test-ssh-server.js';
 import pty from 'node-pty';
-import { shellIntegration } from '../shell-integration.js';
+import { shellIntegration, STATUS_OSC } from '../shell-integration.js';
 import { deleteConnection, getConnection, setHostKey, updateConnection } from '../db.js';
 
 // End-to-end session flow over the real WebSocket protocol, against a real
@@ -258,7 +258,7 @@ describe('exit statuses from a real shell', () => {
       // The shell traces every command of its startup files (-x) with PS4 as
       // the prefix. Without and with the hook, the traces differ only in
       // the lines of ours.
-      const ours = /__semi_automatty|BASH_VERSINFO|PROMPT_COMMAND\+=|precmd_functions\+=|\.bashrc|\.zshenv|ZDOTDIR/;
+      const ours = new RegExp(`__semi_automatty|BASH_VERSINFO|PROMPT_COMMAND\\+=|precmd_functions\\+=|\\.bashrc|\\.zshenv|ZDOTDIR|\\]${STATUS_OSC};`);
       const plain = await startupTrace(shellPath, []);
       const integration = shellIntegration(shellPath, process.env)!;
       try {
