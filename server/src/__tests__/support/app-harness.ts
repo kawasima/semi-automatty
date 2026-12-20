@@ -136,7 +136,7 @@ export class SessionClient {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         const seen = this.messages.map((m) => m.type).join(', ');
-        throw new Error(`timed out waiting for ${type}; received: ${seen}`);
+        throw new Error(`timed out waiting for ${type}; received: ${seen}; terminal output ends ${JSON.stringify(this.output.slice(-400))}`);
       }
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, remaining);
