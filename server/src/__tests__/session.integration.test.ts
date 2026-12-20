@@ -100,12 +100,21 @@ function bashReports(bashPath: string): boolean {
  * `args` before it, in `env`: the commands traced, in order.
  */
 function startupTrace(shellPath: string, args: string[], env: NodeJS.ProcessEnv): Promise<string[]> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let out = '';
     const term = pty.spawn(shellPath, [...args, '-x'], {
       cols: 200, rows: 24, cwd: os.tmpdir(),
-      env: { ...env, PS4: '+trace+ ' } as Record<string, string>,
+      // Debian's /etc/zsh/zshrc runs compinit unless told not to, and on a CI
+      // runner compinit asks about group-writable directories; with ZDOTDIR
+      // empty, no file of the test's is there to tell it.
+      env: { ...env, PS4: '+trace+ ', skip_global_compinit: '1' } as Record<string, string>,
     });
+    // A shell that asks something at startup never reaches the `exit` below:
+    // fail with what it showed rather than at the test's timeout.
+    const timer = setTimeout(() => {
+      term.kill();
+      reject(new Error(`${shellPath} did not exit; its output ends ${JSON.stringify(out.slice(-300))}`));
+    }, 5_000);
     term.onData((d) => {
       out += d;
       // fish 4 asks what the terminal is; the others never do.
@@ -113,10 +122,13 @@ function startupTrace(shellPath: string, args: string[], env: NodeJS.ProcessEnv)
     });
     // bash repeats PS4's first character for each level of sourcing: a file
     // ours sources is one level deeper. The commands are what is compared.
-    term.onExit(() => resolve(out.split(/\r?\n/).flatMap((l) => {
-      const m = /^\++trace\+ (.*)$/.exec(l);
-      return m ? [m[1]] : [];
-    })));
+    term.onExit(() => {
+      clearTimeout(timer);
+      resolve(out.split(/\r?\n/).flatMap((l) => {
+        const m = /^\++trace\+ (.*)$/.exec(l);
+        return m ? [m[1]] : [];
+      }));
+    });
     // Read once the startup files have run: the shell exits at its first prompt.
     term.write('exit\r');
   });
