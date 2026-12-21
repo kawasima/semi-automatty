@@ -146,7 +146,7 @@ export class SessionHub {
    */
   private readonly nextStep = (): StepId => ++this.lastStep;
 
-  constructor(private readonly options: { promptTimeoutMs?: number; quietMs?: number; maxEvents?: number } = {}) {}
+  constructor(private readonly options: { promptTimeoutMs?: number; quietMs?: number; maxEvents?: number; maxSessions?: number } = {}) {}
 
   // --- Pages ---
 
@@ -526,7 +526,8 @@ export class SessionHub {
   private connect(driver: DriverRef, connection: number | 'local', secret: string | undefined, list: { name: string; content: string } | null): Session {
     const session = new Session(driver, this.options.maxEvents ?? MAX_EVENTS);
     this.sessions.push(session);
-    if (this.sessions.length > MAX_SESSIONS) this.sessions.splice(0, this.sessions.length - MAX_SESSIONS);
+    const kept = this.options.maxSessions ?? MAX_SESSIONS;
+    if (this.sessions.length > kept) this.sessions.splice(0, this.sessions.length - kept);
     const attempt: Extract<Slot, { kind: 'connecting' }> = { kind: 'connecting', session, cancel: new AbortController(), wait: null };
     this.slot = attempt;
     this.screen = [];

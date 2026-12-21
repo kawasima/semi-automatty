@@ -159,7 +159,7 @@ function claimAsked(session: string, step: number): boolean {
   }
 }
 
-/** The sessions this program keeps marks for. Read before the server is asked which it keeps. */
+/** The sessions this program keeps marks for. */
 function markedSessions(): string[] {
   try {
     return fs.readdirSync(sessionsDir);
@@ -196,9 +196,21 @@ async function request<T>(method: string, route: string, body?: unknown): Promis
   return (res.status === 204 ? undefined : await res.json()) as T;
 }
 
-/** Every session the server keeps, in the order they were opened. */
-async function sessions(): Promise<SessionView[]> {
-  return (await request<SessionList>('GET', '/api/sessions')).sessions;
+/**
+ * Every session the server keeps, in the order they were opened, and the one
+ * the reading commands follow (see followed). The one way a command learns
+ * which sessions there are: what this program kept is held to the server's
+ * answer first, whichever command asks. It is told, once, how each session
+ * it opened ended, other than the one followed (which the command shows), or
+ * that the server no longer keeps it; marks of sessions gone are forgotten.
+ */
+async function track(): Promise<{ all: SessionView[]; target: SessionView | null }> {
+  // Read before the server is asked: a session marked since is not taken for one it forgot.
+  const names = markedSessions();
+  const all = (await request<SessionList>('GET', '/api/sessions')).sessions;
+  const target = followed(all);
+  tellEnded(names, all, target?.id ?? null);
+  return { all, target };
 }
 
 /** The events of `session` after `after`, and the session as of the last of them. */
@@ -229,12 +241,7 @@ function show(s: SessionView): void {
 
 const goneLine = (session: string) => `session ${session}, which this program opened: no longer kept (the server restarted, or it ended long ago)`;
 
-/**
- * Tells how each session this program opened, other than `except`, ended,
- * once; and forgets the sessions the server no longer keeps. `names` were
- * read before `all` was asked for: a session marked since is not in `names`,
- * and is not taken for one the server forgot.
- */
+/** See track. */
 function tellEnded(names: string[], all: SessionView[], except: string | null): void {
   for (const s of all) {
     if (s.yours && s.phase === 'ended' && s.id !== except && !has(s.id, 'told')) show(s);
@@ -333,7 +340,7 @@ async function main(argv: string[]): Promise<number> {
     console.log(describe(await request<SessionView>('POST', `/api/sessions/${session}/answer`, msg)));
   };
   const stop = async (msg: object) => {
-    const s = driving(await sessions());
+    const s = driving((await track()).all);
     if (!s) throw new Failure('This program drives no session: open one with start');
     await answer(s.id, msg);
   };
@@ -354,18 +361,15 @@ async function main(argv: string[]): Promise<number> {
       const connection = on === undefined ? 'local' : pick(await request<SavedConnectionSummary[]>('GET', '/api/connections'), on, 'connection').id;
       // A session this program opened and has not been told the end of is
       // told now: the new one is the one it follows from here.
-      const names = markedSessions();
-      tellEnded(names, await sessions(), null);
+      const { target } = await track();
+      if (target?.yours && target.phase === 'ended') show(target);
       const opened = await request<ProgramSession>('POST', '/api/sessions', { connection, list: list.id });
       mark(opened.session, 'opened');
       console.log(`session ${opened.session}: opened to run "${list.name}". Follow it with: semi wait`);
       return 0;
     }
     case 'status': {
-      const names = markedSessions();
-      const all = await sessions();
-      const target = followed(all);
-      tellEnded(names, all, target?.id ?? null);
+      const { target } = await track();
       if (target) show(target);
       else console.log('no session');
       return 0;
@@ -374,7 +378,7 @@ async function main(argv: string[]): Promise<number> {
       const timeout = Number(flag(args, '--timeout') ?? '300');
       if (!(timeout > 0)) throw new Failure('--timeout must be a number of seconds');
       const deadline = Date.now() + timeout * 1000;
-      const target = followed(await sessions());
+      const { target } = await track();
       if (!target) {
         console.log('no session');
         return 3;
@@ -442,7 +446,7 @@ async function main(argv: string[]): Promise<number> {
       const given = flag(args, '--tail') ?? '40';
       if (!/^\d+$/.test(given)) throw new Failure('--tail must be a number of lines');
       const tail = Number(given);
-      const target = followed(await sessions());
+      const { target } = await track();
       if (!target) {
         console.log('no session');
         return 0;
@@ -478,7 +482,7 @@ async function main(argv: string[]): Promise<number> {
       await stop({ type: 'interrupt' });
       return 0;
     case 'end': {
-      const all = await sessions();
+      const { all, target } = await track();
       const open = driving(all);
       if (open) {
         try {
@@ -490,10 +494,9 @@ async function main(argv: string[]): Promise<number> {
         show((await events(open.id, Number.MAX_SAFE_INTEGER, 0)).session);
         return 0;
       }
-      // One that ended before this program was told is told now.
-      const newest = all.filter((s) => s.yours).at(-1);
-      if (newest && !has(newest.id, 'told')) {
-        show(newest);
+      // The one it follows, if it ended before this program was told, is told now.
+      if (target?.yours && target.phase === 'ended') {
+        show(target);
         return 0;
       }
       // Nothing to end is not a failure.

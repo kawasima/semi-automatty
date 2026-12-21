@@ -64,6 +64,13 @@ import { Logger } from './logger.js';
  */
 const CLEAR_LINE = '\x05\x15';
 
+/**
+ * Keys that make the shell or the command act: Enter (CR, LF), and Ctrl-C,
+ * Ctrl-D, Ctrl-Z and Ctrl-\, which a terminal turns into a signal or an end
+ * of input.
+ */
+const ACTING_KEYS = [0x0d, 0x0a, 0x03, 0x04, 0x1a, 0x1c];
+
 type Timer = ReturnType<typeof setTimeout>;
 
 /**
@@ -164,12 +171,23 @@ export class CommandOrchestrator {
 
   /**
    * Keystrokes from the operator's terminal, passed on while the run accepts
-   * them. Enter makes the shell do something new: a status reported before
-   * it says nothing about what follows.
+   * them. A key that makes the shell or the command act (ACTING_KEYS) starts
+   * what is observed afresh, as the run's own writes do; other keys are
+   * echoed and change nothing that was observed.
    */
   terminalInput(data: Buffer): void {
     if (!this.acceptsTerminalInput()) return;
-    if (data.includes(0x0d) || data.includes(0x0a)) this.forgetObservations();
+    if (ACTING_KEYS.some((key) => data.includes(key))) this.write(data);
+    else this.shell.write(data);
+  }
+
+  /**
+   * Writes to the shell for the run. What follows is the shell's answer to
+   * this: what was observed before it (output, a reported status) is
+   * forgotten, whatever the state, and only what the shell prints next counts.
+   */
+  private write(data: string | Buffer): void {
+    this.forgetObservations();
     this.shell.write(data);
   }
 
@@ -208,7 +226,7 @@ export class CommandOrchestrator {
     if (s.kind !== 'awaiting-approval' || s.step !== step) return this.notPending(step);
     this.settle('answered');
     this.logger.log('info', `Executing: ${this.commands[s.index].content}`);
-    this.shell.write('\n');
+    this.write('\n');
     this.watch(s.index);
     return null;
   }
@@ -226,7 +244,7 @@ export class CommandOrchestrator {
       return `Did not send the password for step ${step}: the command printed more after asking for it`;
     }
     this.settle('answered');
-    this.shell.write(`${password}\n`);
+    this.write(`${password}\n`);
     this.statuses[s.index] = 'completed';
     this.logger.log('command', `Sent the password (line ${this.commands[s.index].lineNumber})`);
     this.watch(s.command);
@@ -244,7 +262,7 @@ export class CommandOrchestrator {
     }
     if (s.kind !== 'awaiting-approval' || s.step !== step) return this.notPending(step);
     this.settle('answered');
-    this.shell.write(CLEAR_LINE);
+    this.write(CLEAR_LINE);
     this.statuses[s.index] = 'skipped';
     this.skipInputs(s.index, 'its command was skipped');
     this.logger.log('info', `Skipped: ${this.commands[s.index].content} (line ${this.commands[s.index].lineNumber})`);
@@ -288,7 +306,7 @@ export class CommandOrchestrator {
     const s = this.state;
     if (s.kind === 'finished') return;
     this.settle({ withdrawn: 'the run was aborted' });
-    if (s.kind === 'awaiting-approval') this.shell.write(CLEAR_LINE);
+    if (s.kind === 'awaiting-approval') this.write(CLEAR_LINE);
     this.logger.log('warn', 'Run aborted by the operator');
     this.finish('aborted');
   }
@@ -302,10 +320,11 @@ export class CommandOrchestrator {
    * decision on a command that has returned to the prompt. Taken otherwise,
    * after the run is over too: a command Abort Run left running is stopped so.
    *
-   * What was asked about the running command (its password, how it ended
-   * when no prompt came) was asked of a command Ctrl-C now changes: it is
-   * withdrawn at once, and the run watches the command afresh, from what the
-   * shell prints after Ctrl-C.
+   * Whatever the state, the run goes on only from what the shell prints
+   * after Ctrl-C (see write). What was asked about the running command (its
+   * password, how it ended when no prompt came) was asked of a command
+   * Ctrl-C now changes: it is withdrawn at once, and the run watches the
+   * command afresh.
    */
   interrupt(): Refusal {
     const s = this.state;
@@ -315,14 +334,13 @@ export class CommandOrchestrator {
     const index = s.kind === 'executing' ? s.index : s.kind === 'awaiting-password' ? s.command : s.kind === 'unresolved' ? s.index : null;
     this.logger.log('warn', index === null ? 'Sent Ctrl-C to the shell' : `Sent Ctrl-C to the running command (line ${this.commands[index].lineNumber})`);
     this.settle({ withdrawn: 'Ctrl-C was sent to the command' });
-    this.shell.write('\x03');
+    this.write('\x03');
     if (s.kind === 'awaiting-password') {
       this.statuses[s.index] = 'pending';
       this.watch(s.command);
     } else if (s.kind === 'unresolved' && s.index !== null) {
       this.watch(s.index);
     } else if (s.kind === 'unresolved') {
-      this.forgetObservations();
       this.transition({ kind: 'awaiting-prompt', timer: this.promptTimer(null) });
       this.broadcastState();
     }
@@ -571,7 +589,7 @@ export class CommandOrchestrator {
       const comments = [...this.accumulatedComments];
       this.statuses[index] = 'confirming';
       // Type the command without Enter, on an empty line, for the operator to review.
-      this.shell.write(CLEAR_LINE + cmd.content);
+      this.write(CLEAR_LINE + cmd.content);
       this.logger.log('command', `Typed: ${cmd.content}`);
       this.transition({ kind: 'awaiting-approval', step, index, comments });
       this.ask();

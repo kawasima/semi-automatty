@@ -394,6 +394,44 @@ describe('semi', () => {
     }
   });
 
+  it('is told by wait that its session is gone when the server restarted between two of its runs', async () => {
+    sh();
+    createList('mine', 'echo mine');
+    const id = sessionIn((await semi('start', 'mine', '--on', 'sh')).out);
+    expect((await semi('wait', '--timeout', '10')).code).toBe(0);
+
+    const port = Number(new URL(app.baseUrl).port);
+    await app.close();
+    app = await startApp({ port });
+    const waited = await semi('wait', '--timeout', '1');
+    expect(waited).toMatchObject({ code: 3, out: `session ${id}, which this program opened: no longer kept (the server restarted, or it ended long ago)\nno session\n` });
+    expect(marked()).toEqual([]);
+  });
+
+  it('is told by wait that its session is no longer kept, and follows the session there is now', async () => {
+    await app.close();
+    // The server keeps one session: a new one pushes out the last.
+    app = await startApp({ maxSessions: 1 });
+    const connection = sh();
+    createList('mine', 'echo mine');
+    const id = sessionIn((await semi('start', 'mine', '--on', 'sh')).out);
+    expect((await semi('wait', '--timeout', '10')).code).toBe(0);
+
+    const page = await SessionClient.connect(app.wsUrl);
+    try {
+      page.send({ type: 'connect', connection });
+      await page.next('connected');
+      page.start('echo theirs');
+      await page.next('prompt-confirm');
+      const waited = await semi('wait', '--timeout', '10');
+      expect(waited.out.split('\n')[0]).toBe(`session ${id}, which this program opened: no longer kept (the server restarted, or it ended long ago)`);
+      expect(waited).toMatchObject({ code: 2, out: expect.stringContaining('driven by a page') });
+      expect(marked()).toEqual([(await current()).id]);
+    } finally {
+      await page.close();
+    }
+  });
+
   it('reports a question someone else is asked even when its event is no longer kept', async () => {
     await app.close();
     // Every session keeps its last event alone.

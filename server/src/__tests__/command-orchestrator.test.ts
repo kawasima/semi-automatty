@@ -739,6 +739,43 @@ describe('CommandOrchestrator', () => {
       expect(of('decision-withdrawn')).toEqual([{ type: 'decision-withdrawn', step: asked.step, reason: 'the run was aborted' }]);
     });
 
+    describe('goes on only from what the shell prints after Ctrl-C', () => {
+      it('while a command runs: a prompt printed before it, not yet quiet, ends nothing', () => {
+        const t = started('sleep 99\necho next');
+        t.orchestrator.confirm(t.of('prompt-confirm')[0].step);
+        t.detector.output('\r\n$ '); // not quiet yet
+        t.orchestrator.interrupt();
+        vi.advanceTimersByTime(QUIET_MS);
+        expect(t.of('command-complete')).toEqual([]);
+        expect(t.of('prompt-confirm')).toHaveLength(1);
+        t.output('^C\r\n$ ');
+        expect(t.of('command-complete')).toHaveLength(1);
+        expect(t.of('prompt-confirm')).toHaveLength(2);
+      });
+
+      it('while the run waits for the first prompt: a prompt printed before it starts nothing', () => {
+        const t = setup();
+        t.orchestrator.start('echo hello', 'hello');
+        t.detector.output('$ '); // not quiet yet
+        t.orchestrator.interrupt();
+        vi.advanceTimersByTime(QUIET_MS);
+        expect(t.of('prompt-confirm')).toEqual([]);
+        t.output('^C\r\n$ ');
+        expect(t.of('prompt-confirm')).toHaveLength(1);
+      });
+
+      it('when the person presses Ctrl-C in the terminal, as when the run sends it', () => {
+        const t = started('sleep 99\necho next');
+        t.orchestrator.confirm(t.of('prompt-confirm')[0].step);
+        t.detector.output('\r\n$ '); // not quiet yet
+        t.orchestrator.terminalInput(Buffer.from('\x03'));
+        vi.advanceTimersByTime(QUIET_MS);
+        expect(t.of('command-complete')).toEqual([]);
+        t.output('^C\r\n$ ');
+        expect(t.of('command-complete')).toHaveLength(1);
+      });
+    });
+
     it('leaves what it waited for to the end of the session to tell', () => {
       const { orchestrator, of } = started('echo hello');
       expect(orchestrator.pendingDecision()).not.toBeNull();

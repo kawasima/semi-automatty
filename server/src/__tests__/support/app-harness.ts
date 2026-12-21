@@ -23,7 +23,7 @@ export interface AppHarness {
  * (default 20 ms here: a test shell prints a few bytes at once).
  */
 /** Starts the app; on `port` to stand for a restart of one that listened there. */
-export async function startApp(options: { promptTimeoutMs?: number; quietMs?: number; maxEvents?: number; port?: number } = {}): Promise<AppHarness> {
+export async function startApp(options: { promptTimeoutMs?: number; quietMs?: number; maxEvents?: number; maxSessions?: number; port?: number } = {}): Promise<AppHarness> {
   const { port: wanted = 0, ...hubOptions } = options;
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-it-'));
   initDB(dataDir);
