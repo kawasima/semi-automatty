@@ -1,8 +1,8 @@
-import { randomBytes, randomUUID, timingSafeEqual } from 'crypto';
+import { randomUUID, timingSafeEqual } from 'crypto';
 import { WebSocket } from 'ws';
 // ssh2 is CommonJS, and Node finds no named export `utils` in it.
 import ssh2 from 'ssh2';
-import type { ClientMessage, CurrentSession, ProgramSession, ServerMessage, SessionEvent, SessionEvents, SessionId, SessionView, StepId } from '../../shared/protocol.js';
+import type { ClientMessage, ConnectionQuestion, CurrentSession, ProgramSession, Question, ServerMessage, SessionEvent, SessionEvents, SessionId, SessionList, SessionView, StepId } from '../../shared/protocol.js';
 import type { SessionState } from '../../shared/types.js';
 import type { ShellProvider } from './shell-provider.js';
 import { SSHManager } from './ssh-manager.js';
@@ -24,7 +24,10 @@ import { getConnection, getList, setHostKey, type StoredConnection } from './db.
 // if any part fails, what was already acquired is released.
 //
 // A session has one driver: the page whose socket opened it, or a program
-// that opened it through the HTTP API and names it by the token it was given.
+// that opened it through the HTTP API, known by the identity it sends. A
+// program names the session it acts on, and is refused unless it opened it.
+// Every question asked, in any session, gets the next number of one
+// sequence (nextStep), and is answered by that number.
 // A page's session ends when its socket closes, since nobody could confirm or
 // abort any more. A program's does not end with any connection: the program
 // ends it, a page replaces it or ends it, the shell exits, or the attempt to
@@ -46,20 +49,24 @@ import { getConnection, getList, setHostKey, type StoredConnection } from './db.
 // the last of them, in one answer. The state itself (`state-update`) is never
 // kept: it is there to be read whole.
 
-/** Who asks: a page by its socket, or a program by its token. */
-export type Actor = { kind: 'page'; ws: WebSocket } | { kind: 'program'; token: string };
+/**
+ * Who asks: a page by its socket, or a program by its identity, a secret it
+ * keeps and sends with every request (X-Semi-Automatty-Driver).
+ */
+export type Actor = { kind: 'page'; ws: WebSocket } | { kind: 'program'; identity: string };
 
-type DriverRef = { kind: 'browser'; ws: WebSocket } | { kind: 'program'; token: string };
+type DriverRef = { kind: 'browser'; ws: WebSocket } | { kind: 'program'; identity: string };
 
 interface Shell {
   shell: ShellProvider;
   orchestrator: CommandOrchestrator;
 }
 
-/** What a connection attempt waits for from a person. */
-type Wait =
+/** What a connection attempt waits for from a person: a question numbered as the session numbers decisions. */
+type Wait = { step: StepId } & (
   | { kind: 'host-key'; host: string; fingerprint: string; known: string | null; trust: () => void }
-  | { kind: 'secret'; what: 'password' | 'passphrase'; connection: string; give: (secret: string) => void };
+  | { kind: 'secret'; what: 'password' | 'passphrase'; connection: string; give: (secret: string) => void }
+);
 
 type Slot =
   | { kind: 'none' }
@@ -83,8 +90,6 @@ const MAX_SCREEN_BYTES = 1 << 20;
 /** One session, from the request that opened it until it is no longer kept. */
 class Session {
   readonly id: SessionId = randomUUID();
-  /** The command list the run has loaded, once it has. */
-  list: string | null = null;
   /** Why it ended and how its run was then, once it has. */
   end: { reason: string; run: SessionState | null } | null = null;
   private readonly events: SessionEvent[] = [];
@@ -92,14 +97,14 @@ class Session {
   private bytes = 0;
   private last = 0;
 
-  constructor(readonly driver: DriverRef) {}
+  constructor(readonly driver: DriverRef, private readonly maxEvents: number) {}
 
   keep(message: ServerMessage): void {
     const size = Buffer.byteLength(JSON.stringify(message));
     this.events.push({ seq: ++this.last, message });
     this.sizes.push(size);
     this.bytes += size;
-    while (this.events.length > 1 && (this.events.length > MAX_EVENTS || this.bytes > MAX_EVENT_BYTES)) {
+    while (this.events.length > 1 && (this.events.length > this.maxEvents || this.bytes > MAX_EVENT_BYTES)) {
       this.events.shift();
       this.bytes -= this.sizes.shift()!;
     }
@@ -119,8 +124,8 @@ class Session {
     return this.events.filter((e) => e.seq > seq);
   }
 
-  drivenBy(token: string): boolean {
-    return this.driver.kind === 'program' && token !== '' && sameToken(this.driver.token, token);
+  drivenBy(identity: string): boolean {
+    return this.driver.kind === 'program' && identity !== '' && sameSecret(this.driver.identity, identity);
   }
 }
 
@@ -133,8 +138,15 @@ export class SessionHub {
   private readonly watchers = new Set<WebSocket>();
   private readonly waiters = new Set<() => void>();
   private closed = false;
+  private lastStep: StepId = 0;
+  /**
+   * Numbers the next question asked in any session, its connection's and
+   * its run's alike: a step names one question, and answers nothing in
+   * another session.
+   */
+  private readonly nextStep = (): StepId => ++this.lastStep;
 
-  constructor(private readonly options: { promptTimeoutMs?: number; quietMs?: number } = {}) {}
+  constructor(private readonly options: { promptTimeoutMs?: number; quietMs?: number; maxEvents?: number } = {}) {}
 
   // --- Pages ---
 
@@ -169,9 +181,7 @@ export class SessionHub {
         if (s.kind !== 'open') throw new Refused(s.kind === 'none' ? 'Not connected' : 'Not connected yet');
         const list = getList(msg.listId);
         if (!list) throw new Refused('No such command list');
-        refuse(s.shell.orchestrator.start(list.content));
-        // Taken: the run has loaded the list, even if only to fail on it.
-        s.session.list = list.name;
+        refuse(s.shell.orchestrator.start(list.content, list.name));
         return;
       }
       default:
@@ -204,7 +214,7 @@ export class SessionHub {
    * the list's text, the connection's prompt pattern, a list that requires
    * exit statuses on a connection that cannot report them.
    */
-  startForProgram(connection: number | 'local', listId: number): ProgramSession {
+  startForProgram(identity: string, connection: number | 'local', listId: number): ProgramSession {
     if (this.slot.kind !== 'none') {
       throw new Refused(`A session is open, driven by ${this.slot.session.driver.kind === 'browser' ? 'a page' : 'a program'}: it has to end first`);
     }
@@ -224,30 +234,44 @@ export class SessionHub {
     } catch (err) {
       throw new Refused((err as Error).message);
     }
-    const token = randomBytes(24).toString('hex');
-    const session = this.connect({ kind: 'program', token }, connection, undefined, list);
-    return { session: session.id, token };
+    const session = this.connect({ kind: 'program', identity }, connection, undefined, list);
+    return { session: session.id };
   }
 
-  /** An answer, a stop or the end, from the program `token` names. Returns its session as it is then. */
-  fromProgram(token: string, msg: Extract<ClientMessage, { type: 'confirm' | 'confirm-with-password' | 'skip' | 'resolve' | 'abort' | 'interrupt' | 'disconnect' }>): SessionView {
-    const actor: Actor = { kind: 'program', token };
-    if (!this.drives(actor)) {
-      const own = this.sessions.find((s) => s.drivenBy(token));
-      throw new Refused(own?.end ? `The session this program drove has ended: ${own.end.reason}` : this.notDriving(actor));
-    }
-    const session = (this.slot as Exclude<Slot, { kind: 'none' }>).session;
+  /**
+   * An answer, a stop or the end, from the program `identity` names, for
+   * session `id`: refused unless that program drives that session and it is
+   * still open. What it answers is named by step within that session, so an
+   * answer meant for one session never acts on another. Returns the session
+   * as it is then.
+   */
+  fromProgram(identity: string, id: SessionId, msg: Extract<ClientMessage, { type: 'confirm' | 'confirm-with-password' | 'skip' | 'resolve' | 'abort' | 'interrupt' | 'disconnect' }>): SessionView {
+    const session = this.kept(id);
+    if (!session.drivenBy(identity)) throw new Refused(`This program does not drive session ${id}`);
+    if (session.end) throw new Refused(`Session ${id} has ended: ${session.end.reason}`);
+    // Not ended: it is the one in the slot.
     if (msg.type === 'disconnect') {
       this.release('Ended by the program that drove it', false);
     } else {
-      this.answer(actor, msg);
+      this.answer({ kind: 'program', identity }, msg);
     }
-    return this.view(session, token);
+    return this.view(session, identity);
   }
 
   /** The session in the slot, as it is now. */
-  current(token = ''): CurrentSession {
-    return { session: this.slot.kind === 'none' ? null : this.view(this.slot.session, token) };
+  current(identity = ''): CurrentSession {
+    return { session: this.slot.kind === 'none' ? null : this.view(this.slot.session, identity) };
+  }
+
+  /** Every session kept, in the order they were opened, as each is now. */
+  list(identity = ''): SessionList {
+    return { sessions: this.sessions.map((s) => this.view(s, identity)) };
+  }
+
+  private kept(id: SessionId): Session {
+    const session = this.sessions.find((s) => s.id === id);
+    if (!session) throw new NoSuchSession(`No session ${id} is kept: it ended long ago, or before the server restarted`);
+    return session;
   }
 
   /**
@@ -255,9 +279,8 @@ export class SessionHub {
    * if there is none yet and the session has not ended, with the session as
    * of the last of them: both are read at one moment.
    */
-  async events(id: SessionId, after: number, waitMs: number, token = '', signal?: AbortSignal): Promise<SessionEvents> {
-    const session = this.sessions.find((s) => s.id === id);
-    if (!session) throw new NoSuchSession(`No session ${id} is kept: it ended long ago, or before the server restarted`);
+  async events(id: SessionId, after: number, waitMs: number, identity = '', signal?: AbortSignal): Promise<SessionEvents> {
+    const session = this.kept(id);
     const deadline = Date.now() + waitMs;
     // Woken by any session's event or end: waits on until this one has one.
     while (session.seq <= after && !session.end && Date.now() < deadline && !signal?.aborted && !this.closed) {
@@ -273,7 +296,7 @@ export class SessionHub {
         signal?.addEventListener('abort', done, { once: true });
       });
     }
-    return { session: this.view(session, token), seq: session.seq, from: session.from, events: session.after(after) };
+    return { session: this.view(session, identity), seq: session.seq, from: session.from, events: session.after(after) };
   }
 
   /** Ends the session there is and the waits on events: the server stops. */
@@ -290,22 +313,18 @@ export class SessionHub {
     const s = this.slot;
     if (msg.type === 'trust-host-key' || msg.type === 'give-secret' || msg.type === 'decline') {
       const w = s.kind === 'connecting' ? s.wait : null;
-      if (!w || !this.isPerson(actor)) throw new Refused('No such question is awaiting your answer');
+      if (!w || w.step !== msg.step || !this.isPerson(actor)) throw new Refused(`Question ${msg.step} is not awaiting your answer`);
       if (msg.type === 'decline') {
-        const asked = w.kind === 'host-key' ? w.fingerprint : null;
-        if (asked !== msg.fingerprint) throw new Refused('No such question is awaiting your answer');
         this.release(w.kind === 'host-key' ? 'Connection cancelled: the host key was not trusted' : 'Connection cancelled: the secret was not given', true);
-      } else if (msg.type === 'trust-host-key') {
-        if (w.kind !== 'host-key' || w.fingerprint !== msg.fingerprint) throw new Refused('No such host key is awaiting a decision');
-        if (s.kind === 'connecting') s.wait = null;
-        this.deliver({ type: 'question-answered' });
-        w.trust();
-      } else {
-        if (w.kind !== 'secret') throw new Refused('No secret is awaited');
-        if (s.kind === 'connecting') s.wait = null;
-        this.deliver({ type: 'question-answered' });
-        w.give(msg.secret);
+        return;
       }
+      if (msg.type === 'trust-host-key' ? w.kind !== 'host-key' : w.kind !== 'secret') {
+        throw new Refused(`Question ${msg.step} asks for ${w.kind === 'host-key' ? 'trust in a host key' : 'a secret'}`);
+      }
+      if (s.kind === 'connecting') s.wait = null;
+      this.deliver({ type: 'question-answered', step: w.step });
+      if (w.kind === 'host-key') w.trust();
+      else if (msg.type === 'give-secret') w.give(msg.secret);
       return;
     }
     if (msg.type === 'abort' || msg.type === 'interrupt' || msg.type === 'end-session') {
@@ -358,7 +377,7 @@ export class SessionHub {
     if (s.kind === 'none') return false;
     const driver = s.session.driver;
     if (actor.kind === 'page') return driver.kind === 'browser' && driver.ws === actor.ws;
-    return s.session.drivenBy(actor.token);
+    return s.session.drivenBy(actor.identity);
   }
 
   private watches(actor: Actor): boolean {
@@ -375,7 +394,6 @@ export class SessionHub {
   private notDriving(actor: Actor): string {
     const s = this.slot;
     if (s.kind === 'none') return 'Not connected';
-    if (actor.kind === 'program') return 'This session is not the one this program drives';
     return s.session.driver.kind === 'program'
       ? 'A program drives this session: a page that watches it may stop it or end it, or give a secret'
       : 'Session is owned by another client';
@@ -389,24 +407,27 @@ export class SessionHub {
 
   // --- Reading ---
 
-  /** `session` as it is now, for the holder of `token`. */
-  private view(session: Session, token: string): SessionView {
+  /** `session` as it is now, for the program `identity` names. */
+  private view(session: Session, identity: string): SessionView {
     const s = this.slot;
     const live = s.kind !== 'none' && s.session === session ? s : null;
-    const run = live?.kind === 'open' ? live.shell.orchestrator.snapshot() : session.end?.run ?? null;
-    const w = live?.kind === 'connecting' ? live.wait : null;
+    const snapshot = live?.kind === 'open' ? live.shell.orchestrator.snapshot() : session.end?.run ?? null;
     return {
       id: session.id,
       driver: session.driver.kind,
-      list: session.list,
       phase: live ? live.kind : 'ended',
-      waitingFor: w && (w.kind === 'host-key' ? { kind: 'host-key', host: w.host, fingerprint: w.fingerprint } : { kind: 'secret', what: w.what }),
       // A run that loaded no list is none.
-      run: run && run.phase !== 'ready' ? run : null,
-      pending: live?.kind === 'open' ? live.shell.orchestrator.pendingDecision() : null,
+      run: snapshot && snapshot.phase !== 'ready' ? snapshot : null,
+      pending: live ? this.pending(live) : null,
       ended: session.end?.reason ?? null,
-      yours: session.drivenBy(token),
+      yours: session.drivenBy(identity),
     };
+  }
+
+  /** The question the session in the slot waits on, as it was asked. */
+  private pending(s: Exclude<Slot, { kind: 'none' }>): Question | null {
+    if (s.kind === 'open') return s.shell.orchestrator.pendingDecision();
+    return s.wait && question(s.wait);
   }
 
   private watch(ws: WebSocket): void {
@@ -414,7 +435,7 @@ export class SessionHub {
     if (s.kind === 'none') throw new Refused('No session to watch');
     if (this.drives({ kind: 'page', ws })) throw new Refused('This page drives the session');
     this.watchers.add(ws);
-    send(ws, { type: 'watching', session: s.session.id, driver: s.session.driver.kind, list: s.session.list ?? '', connected: s.kind === 'open' });
+    send(ws, { type: 'watching', session: s.session.id, driver: s.session.driver.kind, connected: s.kind === 'open' });
     // What happened so far, as the driver was shown it: the log, the run's
     // state, the terminal, then what the session waits for now.
     for (const e of s.session.after(0)) {
@@ -424,12 +445,8 @@ export class SessionHub {
     if (ws.readyState === WebSocket.OPEN) {
       for (const chunk of this.screen) ws.send(chunk, { binary: true });
     }
-    if (s.kind === 'open') {
-      const pending = s.shell.orchestrator.pendingDecision();
-      if (pending) send(ws, pending);
-    } else if (s.wait) {
-      send(ws, waitMessage(s.wait));
-    }
+    const pending = this.pending(s);
+    if (pending) send(ws, pending);
   }
 
   // --- Delivery ---
@@ -507,7 +524,7 @@ export class SessionHub {
 
   /** Opens a session for `driver`; it occupies the slot at once and is returned. */
   private connect(driver: DriverRef, connection: number | 'local', secret: string | undefined, list: { name: string; content: string } | null): Session {
-    const session = new Session(driver);
+    const session = new Session(driver, this.options.maxEvents ?? MAX_EVENTS);
     this.sessions.push(session);
     if (this.sessions.length > MAX_SESSIONS) this.sessions.splice(0, this.sessions.length - MAX_SESSIONS);
     const attempt: Extract<Slot, { kind: 'connecting' }> = { kind: 'connecting', session, cancel: new AbortController(), wait: null };
@@ -528,9 +545,10 @@ export class SessionHub {
       if (current()) this.deliver(msg);
     };
     /** Asks a person, and waits for the answer or the end of the attempt. */
-    const ask = (wait: Wait) => {
-      attempt.wait = wait;
-      deliver(waitMessage(wait));
+    const ask = (wait: DistributiveOmit<Wait, 'step'>) => {
+      const numbered = { ...wait, step: this.nextStep() } as Wait;
+      attempt.wait = numbered;
+      deliver(question(numbered));
     };
 
     const logger = new Logger((entry) => deliver({ type: 'log', entry }));
@@ -628,6 +646,7 @@ export class SessionHub {
       const orchestrator = new CommandOrchestrator(shell, detector, deliver, logger, {
         promptTimeoutMs: this.options.promptTimeoutMs,
         exitStatus,
+        nextStep: this.nextStep,
       });
       opened = { shell, orchestrator };
       this.slot = { kind: 'open', session, shell: opened };
@@ -637,7 +656,7 @@ export class SessionHub {
       deliver({ type: 'connected' });
       // A program's list: a run just opened takes it (what only the shell
       // decides fails the run, and the log says why).
-      if (list && orchestrator.start(list.content) === null) session.list = list.name;
+      if (list) orchestrator.start(list.content, list.name);
     } catch (err) {
       shell?.disconnect();
       detector?.dispose();
@@ -661,11 +680,13 @@ function refuse(refusal: Refusal): void {
 }
 
 /** The question a connection attempt puts to a person. */
-function waitMessage(wait: Wait): ServerMessage {
+function question(wait: Wait): ConnectionQuestion {
   return wait.kind === 'host-key'
-    ? { type: 'prompt-host-key', host: wait.host, fingerprint: wait.fingerprint, known: wait.known }
-    : { type: 'prompt-secret', what: wait.what, connection: wait.connection };
+    ? { type: 'prompt-host-key', step: wait.step, host: wait.host, fingerprint: wait.fingerprint, known: wait.known }
+    : { type: 'prompt-secret', step: wait.step, what: wait.what, connection: wait.connection };
 }
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
 /**
  * The secret a saved SSH connection needs a person to give: its password, or
@@ -680,7 +701,7 @@ function secretNeeded(saved: StoredConnection): 'password' | 'passphrase' | null
   return parsed instanceof Error && /passphrase/i.test(parsed.message) ? 'passphrase' : null;
 }
 
-function sameToken(a: string, b: string): boolean {
+function sameSecret(a: string, b: string): boolean {
   const x = Buffer.from(a);
   const y = Buffer.from(b);
   return x.length === y.length && timingSafeEqual(x, y);

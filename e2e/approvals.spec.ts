@@ -162,6 +162,43 @@ test('a second click right after Skip does not skip the next command', async ({ 
   await expect(commandItem(page, 'echo a')).toHaveClass(/status-skipped/);
 });
 
+test('a refused password leaves the question on screen, to be answered again', async ({ page, request }) => {
+  // The first password the page sends is refused, as the server refuses one
+  // that output followed: the question stands.
+  let refused = false;
+  await page.routeWebSocket(/\/ws\/session$/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((message) => {
+      if (!refused && typeof message === 'string' && JSON.parse(message).type === 'confirm-with-password') {
+        refused = true;
+        ws.send(JSON.stringify({ type: 'error', message: 'Did not send the password: the command printed more after asking for it' }));
+        return;
+      }
+      server.send(message);
+    });
+  });
+  const connection = await createLocalConnection(request);
+  const asks = 'stty -echo; printf "Password: "; read p; stty echo; echo; echo length-${#p}';
+  const list = await createList(request, [asks, '*****'].join('\n'));
+  await runList(page, list, connection);
+  await awaitingApproval(page, `$ ${asks}`);
+  await page.click('#btn-confirm');
+
+  await expect(page.locator('#password-field')).toBeVisible();
+  await expect(page.locator('#btn-confirm')).toBeEnabled();
+  await page.fill('#password-field', 'first');
+  await page.click('#btn-confirm');
+  await expect(logList(page)).toContainText('Did not send the password');
+  await expect(page.locator('#password-field')).toBeVisible();
+  await expect(page.locator('#password-field')).toHaveValue('');
+  await expect(page.locator('#btn-confirm')).toBeEnabled();
+
+  await page.fill('#password-field', 'second');
+  await page.click('#btn-confirm');
+  await expect(logList(page)).toContainText('length-6');
+  await expect(page.locator('#password-field')).toBeHidden();
+});
+
 test('a password request the command stopped making closes, and the password is not sent', async ({ page, request }) => {
   const connection = await createLocalConnection(request);
   // Asks, and gives up without reading once the test lets it.

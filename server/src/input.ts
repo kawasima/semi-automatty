@@ -111,9 +111,8 @@ export function clientMessage(text: string): ClientMessage {
         secret: string(o, 'secret', { optional: true }),
       };
     case 'trust-host-key':
-      return { type, fingerprint: string(o, 'fingerprint', { nonEmpty: true }) };
     case 'decline':
-      return { type, fingerprint: o.fingerprint === null ? null : string(o, 'fingerprint', { nonEmpty: true }) };
+      return { type, step: step() };
     case 'start':
       return { type, listId: id(o.listId) };
     case 'confirm':
@@ -126,7 +125,7 @@ export function clientMessage(text: string): ClientMessage {
     case 'resize':
       return { type, cols: integer(o, 'cols', 1, 1000), rows: integer(o, 'rows', 1, 1000) };
     case 'give-secret':
-      return { type, secret: string(o, 'secret', {}) };
+      return { type, step: step(), secret: string(o, 'secret', {}) };
     case 'disconnect':
     case 'abort':
     case 'interrupt':
@@ -138,15 +137,26 @@ export function clientMessage(text: string): ClientMessage {
   }
 }
 
-/** POST /api/session: the connection to open and the list to run on it. */
+/** POST /api/sessions: the connection to open and the list to run on it. */
 export function programStartInput(body: unknown): { connection: number | 'local'; list: number } {
   const o = object(body, 'body');
   return { connection: o.connection === 'local' ? 'local' : id(o.connection), list: id(o.list) };
 }
 
 /**
- * POST /api/session/answer: what a program may send, as the page sends it.
- * A program ends its session with DELETE /api/session.
+ * A program's identity (X-Semi-Automatty-Driver): a secret long enough that
+ * another process cannot guess it.
+ */
+export function programIdentity(value: unknown): string {
+  if (typeof value !== 'string' || !/^[0-9A-Za-z_-]{32,256}$/.test(value)) {
+    throw new InvalidInput('X-Semi-Automatty-Driver must be 32 to 256 letters, digits, - or _');
+  }
+  return value;
+}
+
+/**
+ * POST /api/sessions/:id/answer: what a program may send, as the page sends
+ * it. A program ends its session with DELETE /api/sessions/:id.
  */
 export function programAnswerInput(body: unknown): Extract<ClientMessage, { type: 'confirm' | 'confirm-with-password' | 'skip' | 'resolve' | 'abort' | 'interrupt' }> {
   const msg = clientMessage(JSON.stringify(object(body, 'body')));

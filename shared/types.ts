@@ -64,6 +64,8 @@ export type SessionPhase =
 
 export interface SessionState {
   phase: SessionPhase;
+  /** The name of the command list the run loaded, or null before it loaded one. */
+  list: string | null;
   commands: CommandState[];
   currentCommandIndex: number;
   accumulatedComments: string[];

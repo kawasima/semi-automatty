@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { randomBytes } from 'crypto';
 import os from 'os';
 import type { ClientMessage, CurrentSession, ServerMessage, SessionEvents, SessionView } from '../../../shared/protocol.js';
 import { startApp, SessionClient, saveConnection, saveList, type AppHarness } from './support/app-harness.js';
@@ -11,6 +12,12 @@ const COMMANDS = ['# first step', 'echo out-$((20+22))', '# second step', 'echo 
 /** A command that asks for a password with echo off, and prints only its length. */
 const ASKS = ['stty -echo; printf "Password: "; read p; stty echo; echo; echo length-${#p}', '*****'].join('\n');
 const SECRET = 'not-for-the-program';
+/**
+ * A command that runs until Ctrl-C stops it, and says when it is in the
+ * foreground: Ctrl-C sent before then may reach the shell instead, and the
+ * command would go on.
+ */
+const RUNS = 'sh -c \'echo started-$((1+1)); exec sleep 30\' && echo never-$((2+2))';
 const local = () => saveConnection({ connectionType: 'local', shellPath: '/bin/sh', workingDir: os.tmpdir() });
 
 let app: AppHarness;
@@ -40,30 +47,44 @@ async function watcher(): Promise<SessionClient> {
   return p;
 }
 
-/** A program on the HTTP API, as the CLI is. */
+/** A program on the HTTP API, as the CLI is: it names itself by a secret identity. */
 class Program {
-  token = '';
+  readonly identity = randomBytes(24).toString('hex');
   session = '';
   private cursor = 0;
 
-  async request(method: string, path: string, body?: unknown, token = this.token): Promise<{ status: number; body: any }> {
+  async request(method: string, path: string, body?: unknown, identity = this.identity): Promise<{ status: number; body: any }> {
     const res = await fetch(`${app.baseUrl}${path}`, {
       method,
-      headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Semi-Automatty-Driver': token } : {}) },
+      headers: { 'Content-Type': 'application/json', ...(identity ? { 'X-Semi-Automatty-Driver': identity } : {}) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     return { status: res.status, body: res.status === 204 ? null : await res.json() };
   }
 
-  async start(connection: number | 'local', commands: string): Promise<void> {
-    const res = await this.request('POST', '/api/session', { connection, list: saveList(commands) }, '');
-    expect(res.status).toBe(201);
-    this.token = res.body.token;
-    this.session = res.body.session;
+  /** Asks for a session; the answer as it came. */
+  open(connection: number | 'local', listId: number) {
+    return this.request('POST', '/api/sessions', { connection, list: listId });
   }
 
-  answer(msg: Extract<ClientMessage, { type: 'confirm' | 'confirm-with-password' | 'skip' | 'resolve' | 'abort' | 'interrupt' }>) {
-    return this.request('POST', '/api/session/answer', msg);
+  async start(connection: number | 'local', commands: string): Promise<void> {
+    const res = await this.open(connection, saveList(commands));
+    expect(res.status).toBe(201);
+    this.session = res.body.session;
+    this.cursor = 0;
+  }
+
+  answer(msg: Extract<ClientMessage, { type: 'confirm' | 'confirm-with-password' | 'skip' | 'resolve' | 'abort' | 'interrupt' }>, session = this.session) {
+    return this.request('POST', `/api/sessions/${session}/answer`, msg);
+  }
+
+  end(session = this.session) {
+    return this.request('DELETE', `/api/sessions/${session}`);
+  }
+
+  /** Every session kept, as this program is told of them. */
+  async sessions(): Promise<SessionView[]> {
+    return (await this.request('GET', '/api/sessions')).body.sessions;
   }
 
   /** Its session, as it is now. */
@@ -120,22 +141,62 @@ describe('a session a program drives', () => {
     expect(log).not.toContain('then-2');
     expect((await program.status()).run?.commands.map((c) => c.status)).toEqual(['pending', 'completed', 'pending', 'skipped']);
 
-    expect((await program.request('DELETE', '/api/session')).status).toBe(204);
+    expect((await program.end()).status).toBe(204);
     expect(await program.status()).toMatchObject({ phase: 'ended', ended: 'Ended by the program that drove it' });
   });
 
   it('is refused, and not opened, for a list or prompt pattern wrong whatever the shell', async () => {
     const program = new Program();
-    const list = await program.request('POST', '/api/session', { connection: 'local', list: saveList('#!no-such-directive\necho x') }, '');
+    const list = await program.open('local', saveList('#!no-such-directive\necho x'));
     expect(list).toMatchObject({ status: 409, body: { error: expect.stringContaining('unknown directive #!no-such-directive') } });
     const pattern = saveConnection({ connectionType: 'local', shellPath: '/bin/sh', workingDir: os.tmpdir(), promptPattern: '(' });
-    const prompt = await program.request('POST', '/api/session', { connection: pattern, list: saveList('echo x') }, '');
+    const prompt = await program.open(pattern, saveList('echo x'));
     expect(prompt).toMatchObject({ status: 409, body: { error: expect.stringContaining('Invalid prompt pattern') } });
     // Before anyone is asked for the connection's secret.
     const ssh = saveConnection({ connectionType: 'ssh', host: '127.0.0.1', port: 1, username: 'u', authMethod: 'password' });
-    const exit = await program.request('POST', '/api/session', { connection: ssh, list: saveList('#!require-exit-status\necho x') }, '');
+    const exit = await program.open(ssh, saveList('#!require-exit-status\necho x'));
     expect(exit).toMatchObject({ status: 409, body: { error: 'Line 1: this list requires exit statuses, and an SSH connection does not report them' } });
     expect((await program.current()).session).toBeNull();
+  });
+
+  it('is opened only for a program that names itself with a secret identity', async () => {
+    const program = new Program();
+    for (const identity of ['', 'short']) {
+      const res = await program.request('POST', '/api/sessions', { connection: 'local', list: saveList(COMMANDS) }, identity);
+      expect(res).toMatchObject({ status: 400, body: { error: expect.stringContaining('X-Semi-Automatty-Driver') } });
+    }
+    expect((await program.current()).session).toBeNull();
+  });
+
+  it('refuses a step of an earlier session, in that session and in the next', async () => {
+    const program = new Program();
+    await program.start(local(), COMMANDS);
+    const old = await program.next('prompt-confirm');
+    const earlier = program.session;
+    expect((await program.end()).status).toBe(204);
+
+    await program.start(local(), COMMANDS);
+    const now = await program.next('prompt-confirm');
+    // Every question has a number of its own, across sessions.
+    expect(now.step).not.toBe(old.step);
+    expect((await program.answer({ type: 'confirm', step: old.step }, earlier)).body.error).toBe(`Session ${earlier} has ended: Ended by the program that drove it`);
+    expect((await program.answer({ type: 'confirm', step: old.step })).body.error).toContain(`step ${now.step} is pending`);
+    // Nor does an end meant for the earlier one end this one.
+    expect((await program.end(earlier)).status).toBe(409);
+    expect(await program.status()).toMatchObject({ phase: 'open', pending: now });
+  });
+
+  it('tells a program which sessions it opened, in the order they were opened', async () => {
+    const program = new Program();
+    await program.start(local(), COMMANDS);
+    const first = program.session;
+    await program.end();
+    await program.start(local(), COMMANDS);
+    const other = new Program();
+    expect((await program.sessions()).map((s) => [s.id, s.yours])).toEqual([[first, true], [program.session, true]]);
+    expect((await other.sessions()).map((s) => s.yours)).toEqual([false, false]);
+    // Nor may another program act on them.
+    expect((await other.end(program.session)).body.error).toBe(`This program does not drive session ${program.session}`);
   });
 
   it('answers a stale step with the refusal, and nothing runs', async () => {
@@ -157,11 +218,11 @@ describe('a session a program drives', () => {
     expect(person.messages.slice(seen).map((m) => m.type)).not.toContain('error');
   });
 
-  it('takes answers only from the program its token names', async () => {
+  it('takes answers only from the program that opened it', async () => {
     const program = new Program();
     await program.start(local(), COMMANDS);
     const first = await program.next('prompt-confirm');
-    const res = await program.request('POST', '/api/session/answer', { type: 'confirm', step: first.step }, 'another');
+    const res = await new Program().answer({ type: 'confirm', step: first.step }, program.session);
     expect(res.status).toBe(409);
     expect((await program.status()).pending).toEqual(first);
   });
@@ -171,7 +232,7 @@ describe('a session a program drives', () => {
     driver.send({ type: 'connect', connection: local() });
     await driver.next('connected');
 
-    const res = await new Program().request('POST', '/api/session', { connection: 'local', list: saveList(COMMANDS) }, '');
+    const res = await new Program().open('local', saveList(COMMANDS));
     expect(res.status).toBe(409);
     expect(res.body.error).toContain('driven by a page');
     expect(driver.types()).not.toContain('disconnected');
@@ -218,9 +279,9 @@ describe('a page that watches', () => {
     const first = await program.next('prompt-confirm');
 
     const person = await watcher();
-    expect(person.messages[0]).toEqual({ type: 'watching', session: program.session, driver: 'program', list: 'test', connected: true });
+    expect(person.messages[0]).toEqual({ type: 'watching', session: program.session, driver: 'program', connected: true });
     expect(person.messages.some((m) => m.type === 'log' && m.entry.message === 'Local shell started')).toBe(true);
-    expect(await person.next('state-update')).toMatchObject({ state: { phase: 'running' } });
+    expect(await person.next('state-update')).toMatchObject({ state: { phase: 'running', list: 'test' } });
     expect(await person.next('prompt-confirm')).toEqual(first);
     await expect.poll(() => person.output).toContain('echo out-$((20+22))');
 
@@ -258,7 +319,7 @@ describe('a page that watches', () => {
   it('stops the command that runs with Ctrl-C, and the run goes on observing it', async () => {
     const program = new Program();
     // `&&`: after `;` the shell would go on to the echo, as it decides.
-    await program.start(local(), 'sleep 30 && echo never-$((2+2))');
+    await program.start(local(), RUNS);
     const first = await program.next('prompt-confirm');
     const person = await watcher();
     // Nothing runs while the typed command awaits approval: Skip erases it.
@@ -266,7 +327,7 @@ describe('a page that watches', () => {
     expect((await person.next('error')).message).toContain('No command is running');
 
     await program.answer({ type: 'confirm', step: first.step });
-    await expect.poll(async () => (await program.status()).run?.commands[0].status).toBe('executing');
+    await expect.poll(() => person.output).toContain('started-2');
     person.send({ type: 'interrupt' });
     // The prompt comes back: the command no longer runs, and never printed.
     await expect.poll(async () => (await program.status()).run?.commands[0].status, { timeout: 5000 }).not.toBe('executing');
@@ -284,7 +345,7 @@ describe('a page that watches', () => {
     expect(await program.next('disconnected')).toEqual({ type: 'disconnected', reason: 'Ended by a person who watched it' });
     expect(await person.next('disconnected')).toEqual({ type: 'disconnected', reason: 'Ended by a person who watched it' });
     expect((await program.current()).session).toBeNull();
-    expect((await program.answer({ type: 'confirm', step: first.step })).body.error).toContain('has ended: Ended by a person who watched it');
+    expect((await program.answer({ type: 'confirm', step: first.step })).body.error).toBe(`Session ${program.session} has ended: Ended by a person who watched it`);
   });
 
   it('leaves the session as it is when it stops watching', async () => {
@@ -368,18 +429,22 @@ describe('an SSH connection a program opens', () => {
     });
     const program = new Program();
     await program.start(connection, COMMANDS);
-    await program.next('prompt-secret');
-    expect(await program.status()).toMatchObject({ phase: 'connecting', waitingFor: { kind: 'secret', what: 'password' } });
+    const secret = await program.next('prompt-secret');
+    expect(await program.status()).toMatchObject({ phase: 'connecting', pending: secret });
 
     const person = await watcher();
-    expect(await person.next('prompt-secret')).toEqual({ type: 'prompt-secret', what: 'password', connection: `${sshd.username}@127.0.0.1:${sshd.port}` });
-    person.send({ type: 'give-secret', secret: sshd.password });
+    expect(await person.next('prompt-secret')).toEqual({ type: 'prompt-secret', step: secret.step, what: 'password', connection: `${sshd.username}@127.0.0.1:${sshd.port}` });
+    person.send({ type: 'give-secret', step: secret.step, secret: sshd.password });
 
     const key = await person.next('prompt-host-key');
-    expect((await program.status()).waitingFor).toEqual({ kind: 'host-key', host: `127.0.0.1:${sshd.port}`, fingerprint: key.fingerprint });
-    person.send({ type: 'trust-host-key', fingerprint: key.fingerprint });
+    expect((await program.status()).pending).toEqual(key);
+    // Each question has its own number: the secret's answers nothing now.
+    person.send({ type: 'trust-host-key', step: secret.step });
+    expect((await person.next('error')).message).toBe(`Question ${secret.step} is not awaiting your answer`);
+    person.send({ type: 'trust-host-key', step: key.step });
 
-    await program.next('prompt-confirm');
+    const first = await program.next('prompt-confirm');
+    expect(first.step).toBeGreaterThan(key.step);
     expect(sshd.events).toContain('auth:password:ok');
     expect(JSON.stringify(await program.messages())).not.toContain(sshd.password);
   });
@@ -391,11 +456,11 @@ describe('an SSH connection a program opens', () => {
     const program = new Program();
     await program.start(connection, COMMANDS);
     const person = await watcher();
-    await person.next('prompt-secret');
-    person.send({ type: 'give-secret', secret: sshd.password });
+    const secret = await person.next('prompt-secret');
+    person.send({ type: 'give-secret', step: secret.step, secret: sshd.password });
     const key = await person.next('prompt-host-key');
 
-    person.send({ type: 'decline', fingerprint: key.fingerprint });
+    person.send({ type: 'decline', step: key.step });
     expect(await program.next('disconnected')).toEqual({ type: 'disconnected', reason: 'Connection cancelled: the host key was not trusted' });
     expect((await program.status()).phase).toBe('ended');
   });
@@ -408,21 +473,21 @@ describe('an SSH connection a program opens', () => {
     await program.start(connection, COMMANDS);
     const first = await watcher();
     const second = await watcher();
-    await first.next('prompt-secret');
+    const secret = await first.next('prompt-secret');
     await second.next('prompt-secret');
-    first.send({ type: 'give-secret', secret: sshd.password });
+    first.send({ type: 'give-secret', step: secret.step, secret: sshd.password });
     // The second page stops asking for what the first gave.
-    await second.next('question-answered');
+    expect(await second.next('question-answered')).toEqual({ type: 'question-answered', step: secret.step });
     const key = await first.next('prompt-host-key');
     await second.next('prompt-host-key');
-    first.send({ type: 'trust-host-key', fingerprint: key.fingerprint });
+    first.send({ type: 'trust-host-key', step: key.step });
     await program.next('prompt-confirm');
 
     // The second page's dialogs, answered late.
-    second.send({ type: 'decline', fingerprint: key.fingerprint });
-    expect((await second.next('error')).message).toBe('No such question is awaiting your answer');
-    second.send({ type: 'decline', fingerprint: null });
-    expect((await second.next('error')).message).toBe('No such question is awaiting your answer');
+    second.send({ type: 'decline', step: key.step });
+    expect((await second.next('error')).message).toBe(`Question ${key.step} is not awaiting your answer`);
+    second.send({ type: 'decline', step: secret.step });
+    expect((await second.next('error')).message).toBe(`Question ${secret.step} is not awaiting your answer`);
     expect(await program.status()).toMatchObject({ phase: 'open', run: { phase: 'running' } });
   });
 });
@@ -434,19 +499,19 @@ describe('what a session says of itself', () => {
     await driver.next('connected');
     driver.start(COMMANDS);
     await driver.next('prompt-confirm');
-    const running = (await new Program().current()).session?.list;
+    const running = (await new Program().current()).session?.run?.list;
     expect(running).toBe('test');
 
     driver.start('echo another');
     expect((await driver.next('error')).message).toBe('The run has already started');
-    expect((await new Program().current()).session?.list).toBe(running);
+    expect((await new Program().current()).session?.run?.list).toBe(running);
   });
 
   it('says a run the end of its session cut short was aborted', async () => {
     const program = new Program();
     await program.start(local(), COMMANDS);
     await program.next('prompt-confirm');
-    expect((await program.request('DELETE', '/api/session')).status).toBe(204);
+    expect((await program.end()).status).toBe(204);
     expect(await program.status()).toMatchObject({ phase: 'ended', run: { phase: 'aborted' } });
   });
 

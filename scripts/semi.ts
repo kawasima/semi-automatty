@@ -11,17 +11,27 @@
 // Without a session of its own it only reads: `status`, `wait` and `log` read
 // whatever session there is, a person's too.
 //
-// The server is SEMI_AUTOMATTY_URL, or http://127.0.0.1:$PORT (3000). Between
-// two runs of this command, files only its user can read keep, for each
-// session, the token that names this program its driver (drives/<session>)
-// and the last event `wait` printed (cursors/<session>). Each file is one
-// session's and is named by it: what one run of this command does to a
-// session's files never touches another session's.
+// The server is SEMI_AUTOMATTY_URL, or http://127.0.0.1:$PORT (3000). This
+// program names itself to it with a secret identity, made once and kept in a
+// file only its user can read. The server records which identity opened each
+// session; which sessions are this program's, and which of them it opened
+// last, are the server's answer, never worked out here. A decision is named
+// by its session and its step (<session>:<step>), so an answer meant for one
+// session never acts on another.
+//
+// What this program has done with a session is kept between its runs, in a
+// folder per session, as marks that are only ever added: the last event a
+// wait printed (seq-N), the last question a wait reported as someone else's
+// (asked-N), that it was told of the session's end (told), that it opened the
+// session (opened). A value is the largest mark of its kind, so two runs that
+// overlap never take one back. A question is reported by the one run that
+// creates its asked-N mark: creating it is the claim, and fails for the other.
 
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import type { CurrentSession, ProgramSession, SessionEvents, SessionView } from '../shared/protocol.ts';
+import { randomBytes } from 'crypto';
+import type { ProgramSession, Question, SessionEvents, SessionList, SessionView } from '../shared/protocol.ts';
 import type { CommandListSummary, SavedConnectionSummary, SessionState } from '../shared/types.ts';
 import { LineJoiner, linesOf, type LogLine } from '../shared/transcript.ts';
 
@@ -34,26 +44,30 @@ const USAGE = `usage: semi <command>
   status                        the session, and what it waits for
   wait [--timeout <seconds>]    wait until something happens that asks for an answer
                                 or ends the run; print what was logged meanwhile, then
-                                the status. It follows the session this program drives,
-                                or else the session there is
+                                the status. It follows the session this program opened
+                                last, or else the session there is
   log [--tail <n>]              the last <n> log lines of that session (default 40)
-  confirm <step>                run the command step <step> asks about
-  skip <step>                   skip it
-  resolve <step> completed|failed
+  confirm <session>:<step>      run the command the decision asks about
+  skip <session>:<step>         skip it
+  resolve <session>:<step> completed|failed
                                 how a command whose end was not seen, or that did not
                                 exit 0, ended: failed stops the run
-  abort                         Abort Run: type nothing more (a running command goes on);
-                                while connecting, cancel the attempt, which ends the session
+  abort                         Abort Run in the session this program drives: type nothing
+                                more (a running command goes on); while connecting, cancel
+                                the attempt, which ends the session
   interrupt                     Stop Command: send Ctrl-C to the command that runs
   end                           End Session: close the shell of the session this program drives
+
+status and wait print each decision as <session>:<step>, the name to answer it by.
 
 wait exits 0 when the session waits for a decision this program makes, 2 when
 it is asked of someone else (a person: a password, a secret, a host key; or the
 driver, for a session this program does not drive), 3 when the run is over or
 the session has ended, and 124 when none of that happened within the timeout
-(default 300 s). A question is reported by the wait that reads it being asked:
-the next wait goes on from there. A decision this program makes is reported by
-every wait until it is made.
+(default 300 s). What the session waits for is read from the session as it is,
+not from the events printed. A question for someone else is reported once: by
+the first wait that finds it asked. A decision this program makes is reported
+by every wait until it is made.
 Every command exits 1 when the server cannot be reached or refuses the request.`;
 
 class Failure extends Error {}
@@ -65,103 +79,97 @@ const stateDir = path.join(
   'semi-automatty',
   new URL(server).host.replace(/[^A-Za-z0-9.-]/g, '_'),
 );
-const drivesDir = path.join(stateDir, 'drives');
-const cursorsDir = path.join(stateDir, 'cursors');
+const sessionsDir = path.join(stateDir, 'sessions');
+const identityFile = path.join(stateDir, 'identity');
 
-/** A session this program drives, as `start` kept it. */
-interface Drive {
-  session: string;
-  token: string;
-  /** When it was opened (ms): the newest is the one followed. */
-  opened: number;
+function code(err: unknown): string | undefined {
+  return (err as NodeJS.ErrnoException).code;
 }
 
-/** Writes `file` whole or not at all: a reader never sees half of it. */
-function writeWhole(file: string, text: string): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temporary = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temporary, text, { mode: 0o600 });
-  fs.renameSync(temporary, file);
+/**
+ * This program's identity: made by the first run that needs it and read by
+ * every run after. Two first runs at once agree on one: each offers its own,
+ * and the first to be linked in place is the one both read.
+ */
+function identity(): string {
+  try {
+    return fs.readFileSync(identityFile, 'utf-8').trim();
+  } catch (err) {
+    if (code(err) !== 'ENOENT') throw err;
+  }
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const offered = `${identityFile}.${process.pid}.tmp`;
+  fs.writeFileSync(offered, randomBytes(24).toString('hex'), { mode: 0o600 });
+  try {
+    fs.linkSync(offered, identityFile);
+  } catch (err) {
+    if (code(err) !== 'EEXIST') throw err;
+  } finally {
+    fs.rmSync(offered, { force: true });
+  }
+  return fs.readFileSync(identityFile, 'utf-8').trim();
 }
 
-function readDrives(): Drive[] {
+const folder = (session: string) => path.join(sessionsDir, session);
+
+/** The largest `kind` mark of `session`, or 0 for none. */
+function valueOf(session: string, kind: 'seq' | 'asked'): number {
   let names: string[];
   try {
-    names = fs.readdirSync(drivesDir).filter((n) => n.endsWith('.json'));
-  } catch {
-    return [];
-  }
-  const drives: Drive[] = [];
-  for (const name of names) {
-    try {
-      drives.push(JSON.parse(fs.readFileSync(path.join(drivesDir, name), 'utf-8')) as Drive);
-    } catch {
-      // Removed since it was listed.
-    }
-  }
-  return drives.sort((a, b) => a.opened - b.opened);
-}
-
-function driveOf(session: string): Drive | undefined {
-  return readDrives().find((d) => d.session === session);
-}
-
-/** The session this program drove has ended and it was told: its files go. */
-function forget(session: string): void {
-  fs.rmSync(path.join(drivesDir, `${session}.json`), { force: true });
-  fs.rmSync(path.join(cursorsDir, session), { force: true });
-}
-
-function readCursor(session: string): number {
-  try {
-    const n = Number(fs.readFileSync(path.join(cursorsDir, session), 'utf-8'));
-    return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+    names = fs.readdirSync(folder(session));
   } catch {
     return 0;
   }
-}
-
-function writeCursor(session: string, seq: number): void {
-  writeWhole(path.join(cursorsDir, session), String(seq));
-}
-
-/**
- * Removes the cursors of sessions this program neither drives nor follows
- * now (`current`): one left by a wait on a session that has gone since.
- * A file another run is still writing (.tmp) is left to it.
- */
-function prune(current: string | null): void {
-  const keep = new Set(readDrives().map((d) => d.session));
-  if (current) keep.add(current);
-  let names: string[];
-  try {
-    names = fs.readdirSync(cursorsDir);
-  } catch {
-    return;
-  }
+  let largest = 0;
   for (const name of names) {
-    if (!keep.has(name) && !name.endsWith('.tmp')) fs.rmSync(path.join(cursorsDir, name), { force: true });
+    const m = /^(seq|asked)-(\d+)$/.exec(name);
+    if (m && m[1] === kind) largest = Math.max(largest, Number(m[2]));
+  }
+  return largest;
+}
+
+/** Adds the mark `name` to `session`'s folder. */
+function mark(session: string, name: string): void {
+  fs.mkdirSync(folder(session), { recursive: true, mode: 0o700 });
+  fs.closeSync(fs.openSync(path.join(folder(session), name), 'a', 0o600));
+}
+
+/** Records `seq` as the last event printed of `session`; the value read is the largest recorded. */
+function recordSeq(session: string, seq: number): void {
+  mark(session, `seq-${seq}`);
+  // A smaller mark says nothing the larger does not.
+  for (const name of fs.readdirSync(folder(session))) {
+    const m = /^seq-(\d+)$/.exec(name);
+    if (m && Number(m[1]) < seq) fs.rmSync(path.join(folder(session), name), { force: true });
   }
 }
 
 /**
- * Says how each session this program drove, other than `current`, ended,
- * and forgets it: this program is told, and follows none of them again.
+ * Claims the report of question `step` of `session`: true for the one run
+ * that creates its mark. The marks stay while the session's folder does.
  */
-async function tellEnded(current: string | null): Promise<void> {
-  for (const drive of readDrives()) {
-    if (drive.session === current) continue;
-    try {
-      const s = (await events(drive.session, Number.MAX_SAFE_INTEGER, 0, drive.token)).session;
-      // Not ended: it is the session the slot holds, opened since `current` was read.
-      if (s.phase !== 'ended') continue;
-      console.log(describe(s));
-    } catch (err) {
-      if (!(err instanceof Gone)) throw err;
-      console.log(`session ${drive.session}, which this program drove: no longer kept (the server restarted, or it ended long ago)`);
-    }
-    forget(drive.session);
+function claimAsked(session: string, step: number): boolean {
+  fs.mkdirSync(folder(session), { recursive: true, mode: 0o700 });
+  try {
+    fs.closeSync(fs.openSync(path.join(folder(session), `asked-${step}`), 'wx', 0o600));
+    return true;
+  } catch (err) {
+    if (code(err) === 'EEXIST') return false;
+    throw err;
   }
+}
+
+/** The sessions this program keeps marks for. Read before the server is asked which it keeps. */
+function markedSessions(): string[] {
+  try {
+    return fs.readdirSync(sessionsDir);
+  } catch {
+    return [];
+  }
+}
+
+function has(session: string, name: 'told' | 'opened'): boolean {
+  return fs.existsSync(path.join(folder(session), name));
 }
 
 /** The server keeps no such session. */
@@ -169,12 +177,12 @@ class Gone extends Failure {}
 /** The server answered, and refused the request. */
 class Refused extends Failure {}
 
-async function request<T>(method: string, route: string, body?: unknown, token?: string): Promise<T> {
+async function request<T>(method: string, route: string, body?: unknown): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`${server}${route}`, {
       method,
-      headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Semi-Automatty-Driver': token } : {}) },
+      headers: { 'Content-Type': 'application/json', 'X-Semi-Automatty-Driver': identity() },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   } catch (err) {
@@ -188,9 +196,57 @@ async function request<T>(method: string, route: string, body?: unknown, token?:
   return (res.status === 204 ? undefined : await res.json()) as T;
 }
 
+/** Every session the server keeps, in the order they were opened. */
+async function sessions(): Promise<SessionView[]> {
+  return (await request<SessionList>('GET', '/api/sessions')).sessions;
+}
+
 /** The events of `session` after `after`, and the session as of the last of them. */
-function events(session: string, after: number, waitSeconds: number, token?: string): Promise<SessionEvents> {
-  return request<SessionEvents>('GET', `/api/sessions/${session}/events?after=${after}&wait=${waitSeconds}`, undefined, token);
+function events(session: string, after: number, waitSeconds: number): Promise<SessionEvents> {
+  return request<SessionEvents>('GET', `/api/sessions/${session}/events?after=${after}&wait=${waitSeconds}`);
+}
+
+/**
+ * The session the reading commands follow: the one this program opened last,
+ * until it is told that session's end; or else the session there is now.
+ */
+function followed(all: SessionView[]): SessionView | null {
+  const newest = all.filter((s) => s.yours).at(-1);
+  if (newest && !(newest.phase === 'ended' && has(newest.id, 'told'))) return newest;
+  return all.find((s) => s.phase !== 'ended') ?? null;
+}
+
+/** The session this program drives now, if any: at most one session is open. */
+function driving(all: SessionView[]): SessionView | null {
+  return all.find((s) => s.yours && s.phase !== 'ended') ?? null;
+}
+
+/** Prints `s`; once printed ended, this program was told of the end of a session it opened. */
+function show(s: SessionView): void {
+  console.log(describe(s));
+  if (s.yours && s.phase === 'ended') mark(s.id, 'told');
+}
+
+const goneLine = (session: string) => `session ${session}, which this program opened: no longer kept (the server restarted, or it ended long ago)`;
+
+/**
+ * Tells how each session this program opened, other than `except`, ended,
+ * once; and forgets the sessions the server no longer keeps. `names` were
+ * read before `all` was asked for: a session marked since is not in `names`,
+ * and is not taken for one the server forgot.
+ */
+function tellEnded(names: string[], all: SessionView[], except: string | null): void {
+  for (const s of all) {
+    if (s.yours && s.phase === 'ended' && s.id !== except && !has(s.id, 'told')) show(s);
+  }
+  for (const name of names) {
+    const s = all.find((x) => x.id === name);
+    // A session this program opened keeps its marks while the server keeps it;
+    // what this program read of anyone else's, while that session is open.
+    if (s && (s.yours || s.phase !== 'ended')) continue;
+    if (!s && has(name, 'opened') && !has(name, 'told')) console.log(goneLine(name));
+    fs.rmSync(folder(name), { recursive: true, force: true });
+  }
 }
 
 /** A saved list or connection, by id or by exact name. */
@@ -210,29 +266,30 @@ function lineOf(run: SessionState | null, index: number | null): string {
 
 /** The session, as a few lines. */
 function describe(s: SessionView): string {
+  const list = s.run?.list;
   const head = `session ${s.id}, driven by ${s.driver === 'browser' ? 'a page' : s.yours ? 'this program' : 'a program'}` +
-    (s.list ? `, running "${s.list}"` : '');
+    (list ? `, running "${list}"` : '');
   if (s.phase === 'ended') return `${head}: ended (${s.ended})${s.run ? `, the run ${s.run.phase}` : ''}`;
   // A program's session asks a person on a page that watches it; a page's, the page.
   const person = s.driver === 'program' ? 'a person on a page that watches it' : 'the page that drives it';
+  const p = s.pending;
+  const ref = p && `${s.id}:${p.step}`;
   if (s.phase === 'connecting') {
-    const w = s.waitingFor;
-    if (!w) return `${head}: connecting`;
-    return `${head}: connecting, waits for ${person} to ` +
-      (w.kind === 'secret' ? `give the ${w.what}` : `trust the host key of ${w.host} (${w.fingerprint})`);
+    if (p?.type === 'prompt-secret') return `${head}: connecting, waits for ${person} to give the ${p.what} (${ref})`;
+    if (p?.type === 'prompt-host-key') return `${head}: connecting, waits for ${person} to trust the host key of ${p.host} (${p.fingerprint}) (${ref})`;
+    return `${head}: connecting`;
   }
   const lines = [`${head}: ${s.run?.phase ?? 'connected'}`];
-  const p = s.pending;
   if (p?.type === 'prompt-confirm') {
-    lines.push(`waits for step ${p.step}: confirm or skip line ${p.command.lineNumber}: ${p.command.content}`);
+    lines.push(`waits for ${ref}: confirm or skip line ${p.command.lineNumber}: ${p.command.content}`);
     for (const c of p.comments) lines.push(`  # ${c}`);
   } else if (p?.type === 'prompt-password') {
-    lines.push(`waits for ${person}: the password line ${p.command.lineNumber} (step ${p.step}), for line ${p.asker.lineNumber}: ${p.asker.content}`);
+    lines.push(`waits for ${person}: the password line ${p.command.lineNumber} (${ref}), for line ${p.asker.lineNumber}: ${p.asker.content}`);
   } else if (p?.type === 'prompt-exit-status') {
-    lines.push(`waits for step ${p.step}: ${lineOf(s.run, p.index)} ` +
+    lines.push(`waits for ${ref}: ${lineOf(s.run, p.index)} ` +
       `${p.exitStatus === null ? 'returned to the prompt without an exit status' : `exited with ${p.exitStatus}`}: resolve completed or failed`);
   } else if (p?.type === 'prompt-unresolved') {
-    lines.push(`waits for step ${p.step}: no ${p.expecting === 'password-prompt' ? 'password or shell prompt' : 'prompt'} ` +
+    lines.push(`waits for ${ref}: no ${p.expecting === 'password-prompt' ? 'password or shell prompt' : 'prompt'} ` +
       `within ${p.waitedMs / 1000} s after ${lineOf(s.run, p.index)}: it may still run. resolve completed or failed`);
   }
   return lines.join('\n');
@@ -243,12 +300,10 @@ function over(s: SessionView): boolean {
   return s.phase === 'ended' || (s.run !== null && s.run.phase !== 'running' && s.run.phase !== 'ready');
 }
 
-/** Whether this program, driving `s`, is to decide what it waits for. */
-function decides(s: SessionView): boolean {
-  return s.yours && s.pending !== null && s.pending.type !== 'prompt-password';
+/** Whether a program may answer `q`: what rests on a secret is a person's. */
+function programAnswers(q: Question): boolean {
+  return q.type === 'prompt-confirm' || q.type === 'prompt-unresolved' || q.type === 'prompt-exit-status';
 }
-
-const ASKS = new Set(['prompt-confirm', 'prompt-password', 'prompt-unresolved', 'prompt-exit-status', 'prompt-host-key', 'prompt-secret']);
 
 /** A log line as printed. */
 function text(line: LogLine): string {
@@ -264,36 +319,23 @@ function flag(args: string[], name: string): string | undefined {
   return value;
 }
 
-function step(value: string | undefined): number {
-  if (!value || !/^\d+$/.test(value)) throw new Failure('give the step number status or wait printed');
-  return Number(value);
-}
-
-/**
- * The session a reading command follows: the newest this program drives and
- * has not been told the end of, or else the session there is now.
- */
-async function followed(): Promise<{ session: string; token?: string } | null> {
-  const drive = readDrives().at(-1);
-  if (drive) return { session: drive.session, token: drive.token };
-  const { session } = await request<CurrentSession>('GET', '/api/session');
-  return session && { session: session.id };
-}
-
-/** The session this program drives now: the one in the slot, if a file of this program names it. */
-async function driving(): Promise<Drive> {
-  const { session } = await request<CurrentSession>('GET', '/api/session');
-  const drive = session && driveOf(session.id);
-  if (!drive) throw new Failure('This program drives no session: open one with start');
-  return drive;
+/** A decision as status and wait print it: <session>:<step>. */
+function decision(value: string | undefined): { session: string; step: number } {
+  const m = value === undefined ? null : /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(\d+)$/.exec(value);
+  if (!m) throw new Failure('give the decision as status or wait printed it: <session>:<step>');
+  return { session: m[1], step: Number(m[2]) };
 }
 
 async function main(argv: string[]): Promise<number> {
   const args = [...argv];
   const command = args.shift();
-  const answer = async (msg: object) => {
-    const drive = await driving();
-    console.log(describe(await request<SessionView>('POST', '/api/session/answer', msg, drive.token)));
+  const answer = async (session: string, msg: object) => {
+    console.log(describe(await request<SessionView>('POST', `/api/sessions/${session}/answer`, msg)));
+  };
+  const stop = async (msg: object) => {
+    const s = driving(await sessions());
+    if (!s) throw new Failure('This program drives no session: open one with start');
+    await answer(s.id, msg);
   };
 
   switch (command) {
@@ -310,37 +352,35 @@ async function main(argv: string[]): Promise<number> {
       if (args.length !== 1) throw new Failure(USAGE);
       const list = pick(await request<CommandListSummary[]>('GET', '/api/command-lists'), args[0], 'command list');
       const connection = on === undefined ? 'local' : pick(await request<SavedConnectionSummary[]>('GET', '/api/connections'), on, 'connection').id;
-      // A session this program drove and has not been told the end of is
-      // told now: the new one is the only one it follows from here.
-      const { session: now } = await request<CurrentSession>('GET', '/api/session');
-      await tellEnded(now?.id ?? null);
-      prune(now?.id ?? null);
-      const opened = await request<ProgramSession>('POST', '/api/session', { connection, list: list.id });
-      const drive: Drive = { session: opened.session, token: opened.token, opened: Date.now() };
-      writeWhole(path.join(drivesDir, `${opened.session}.json`), JSON.stringify(drive));
+      // A session this program opened and has not been told the end of is
+      // told now: the new one is the one it follows from here.
+      const names = markedSessions();
+      tellEnded(names, await sessions(), null);
+      const opened = await request<ProgramSession>('POST', '/api/sessions', { connection, list: list.id });
+      mark(opened.session, 'opened');
       console.log(`session ${opened.session}: opened to run "${list.name}". Follow it with: semi wait`);
       return 0;
     }
     case 'status': {
-      // With the token of the session this program opened last, the server says whether it is that one.
-      const { session } = await request<CurrentSession>('GET', '/api/session', undefined, readDrives().at(-1)?.token);
-      await tellEnded(session?.id ?? null);
-      prune(session?.id ?? null);
-      console.log(session ? describe(session) : 'no session');
+      const names = markedSessions();
+      const all = await sessions();
+      const target = followed(all);
+      tellEnded(names, all, target?.id ?? null);
+      if (target) show(target);
+      else console.log('no session');
       return 0;
     }
     case 'wait': {
       const timeout = Number(flag(args, '--timeout') ?? '300');
       if (!(timeout > 0)) throw new Failure('--timeout must be a number of seconds');
       const deadline = Date.now() + timeout * 1000;
-      const target = await followed();
-      prune(target?.session ?? null);
+      const target = followed(await sessions());
       if (!target) {
         console.log('no session');
         return 3;
       }
-      const { session: id, token } = target;
-      let cursor = readCursor(id);
+      const id = target.id;
+      let cursor = valueOf(id, 'seq');
       const joiner = new LineJoiner();
       const write = (s: string) => process.stdout.write(s);
       /** Ends the line output left open, then prints `line`. */
@@ -353,15 +393,14 @@ async function main(argv: string[]): Promise<number> {
         const left = deadline - Date.now();
         let read: SessionEvents;
         try {
-          read = await events(id, cursor, first ? 0 : Math.max(1, Math.min(60, Math.ceil(left / 1000))), token);
+          read = await events(id, cursor, first ? 0 : Math.max(1, Math.min(60, Math.ceil(left / 1000))));
         } catch (err) {
           if (!(err instanceof Gone)) throw err;
-          say(`session ${id}: no longer kept (the server restarted, or it ended long ago)`);
-          forget(id);
+          say(target.yours ? goneLine(id) : `session ${id}: no longer kept (the server restarted, or it ended long ago)`);
+          fs.rmSync(folder(id), { recursive: true, force: true });
           return 3;
         }
         if (read.from > cursor + 1) say(`[warn] events ${cursor + 1} to ${read.from - 1} are no longer kept`);
-        let asked = false;
         for (const e of read.events) {
           if (e.message.type === 'log') {
             const entry = e.message.entry;
@@ -374,23 +413,27 @@ async function main(argv: string[]): Promise<number> {
           } else if (e.message.type === 'error') {
             say(`[error] ${e.message.message}`);
           }
-          if (ASKS.has(e.message.type)) asked = true;
         }
         cursor = read.seq;
-        writeCursor(id, cursor);
+        recordSeq(id, cursor);
+        // What the session waits for is read from the session as of the
+        // events printed: an event no longer kept takes nothing away from it.
         const s = read.session;
-        if (s.phase === 'ended') {
-          say(describe(s));
-          // Told: the files of a session that ended go.
-          forget(id);
-          return 3;
+        const p = s.pending;
+        let result: number | null = null;
+        if (over(s)) {
+          result = 3;
+        } else if (p && s.yours && programAnswers(p)) {
+          // Reported by every wait until it is made.
+          result = 0;
+        } else if (p && p.step > valueOf(id, 'asked') && claimAsked(id, p.step)) {
+          // Someone else's: reported once, by the run that claims it.
+          result = 2;
         }
-        // A decision this program makes is reported until it is made; a
-        // question for someone else, once: by the wait that read it asked.
-        const someoneElse = s.pending !== null || s.waitingFor !== null;
-        const result = over(s) ? 3 : decides(s) ? 0 : asked && someoneElse ? 2 : null;
         if (result !== null || deadline - Date.now() <= 0) {
-          say(describe(s));
+          if (joiner.open) write('\n');
+          joiner.endLine();
+          show(s);
           return result ?? 124;
         }
       }
@@ -399,62 +442,62 @@ async function main(argv: string[]): Promise<number> {
       const given = flag(args, '--tail') ?? '40';
       if (!/^\d+$/.test(given)) throw new Failure('--tail must be a number of lines');
       const tail = Number(given);
-      const target = await followed();
+      const target = followed(await sessions());
       if (!target) {
         console.log('no session');
         return 0;
       }
-      const read = await events(target.session, 0, 0, target.token);
+      const read = await events(target.id, 0, 0);
       const lines = linesOf(read.events.flatMap((e) => (e.message.type === 'log' ? [e.message.entry] : [])));
       const shown = lines.map(text);
       if (read.session.ended) shown.push(`[ended] ${read.session.ended}`);
       if (tail > 0 && shown.length > 0) console.log(shown.slice(-tail).join('\n'));
       return 0;
     }
-    case 'confirm':
-      await answer({ type: 'confirm', step: step(args[0]) });
+    case 'confirm': {
+      const { session, step } = decision(args[0]);
+      await answer(session, { type: 'confirm', step });
       return 0;
-    case 'skip':
-      await answer({ type: 'skip', step: step(args[0]) });
+    }
+    case 'skip': {
+      const { session, step } = decision(args[0]);
+      await answer(session, { type: 'skip', step });
       return 0;
+    }
     case 'resolve': {
+      const { session, step } = decision(args[0]);
       const result = args[1];
-      if (result !== 'completed' && result !== 'failed') throw new Failure('resolve <step> completed|failed');
-      await answer({ type: 'resolve', step: step(args[0]), result });
+      if (result !== 'completed' && result !== 'failed') throw new Failure('resolve <session>:<step> completed|failed');
+      await answer(session, { type: 'resolve', step, result });
       return 0;
     }
     case 'abort':
-      await answer({ type: 'abort' });
+      await stop({ type: 'abort' });
       return 0;
     case 'interrupt':
-      await answer({ type: 'interrupt' });
+      await stop({ type: 'interrupt' });
       return 0;
     case 'end': {
-      // The newest session this program opened: only it can still be open.
-      const drive = readDrives().at(-1);
-      if (!drive) {
-        // Nothing to end is not a failure.
-        console.log('this program drives no session');
+      const all = await sessions();
+      const open = driving(all);
+      if (open) {
+        try {
+          await request('DELETE', `/api/sessions/${open.id}`);
+        } catch (err) {
+          // It may have ended since it was read: what it says next is why.
+          if (!(err instanceof Refused)) throw err;
+        }
+        show((await events(open.id, Number.MAX_SAFE_INTEGER, 0)).session);
         return 0;
       }
-      const read = () => events(drive.session, Number.MAX_SAFE_INTEGER, 0, drive.token).then((e) => e.session);
-      try {
-        let s = await read();
-        if (s.phase !== 'ended') {
-          try {
-            await request('DELETE', '/api/session', undefined, drive.token);
-          } catch (err) {
-            // It may have ended since it was read: what it says next is why.
-            if (!(err instanceof Refused)) throw err;
-          }
-          s = await read();
-        }
-        console.log(describe(s));
-      } catch (err) {
-        if (!(err instanceof Gone)) throw err;
-        console.log(`session ${drive.session}: no longer kept (the server restarted, or it ended long ago)`);
+      // One that ended before this program was told is told now.
+      const newest = all.filter((s) => s.yours).at(-1);
+      if (newest && !has(newest.id, 'told')) {
+        show(newest);
+        return 0;
       }
-      forget(drive.session);
+      // Nothing to end is not a failure.
+      console.log('this program drives no session');
       return 0;
     }
     default:
@@ -466,8 +509,8 @@ async function main(argv: string[]): Promise<number> {
 // The exit code is set, and Node exits once stdout is written out: a pipe
 // written asynchronously (macOS) loses what process.exit() leaves queued.
 main(process.argv.slice(2)).then(
-  (code) => {
-    process.exitCode = code;
+  (exitCode) => {
+    process.exitCode = exitCode;
   },
   (err: unknown) => {
     console.error(err instanceof Failure ? err.message : err);

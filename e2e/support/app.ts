@@ -105,6 +105,15 @@ export async function runList(page: Page, list: Named, connection: Named): Promi
   await page.locator('.connection-info', { hasText: connection.name }).click();
 }
 
+/** Trusts the host key the page asks about; returns what it asked. */
+export async function trustHostKey(page: Page): Promise<string> {
+  await expect(page.locator('#host-key-dialog')).toHaveAttribute('open', '');
+  const asked = await page.locator('#host-key-text').innerText();
+  await page.click('#btn-trust-host-key');
+  await expect(page.locator('#host-key-dialog')).not.toHaveAttribute('open', '');
+  return asked;
+}
+
 export const confirmBar = (page: Page): Locator => page.locator('#confirm-bar');
 export const confirmCommand = (page: Page): Locator => page.locator('#confirm-command');
 

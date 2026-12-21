@@ -1,5 +1,5 @@
 import { init, Terminal, FitAddon } from 'ghostty-web';
-import type { ClientMessage, CurrentSession, Driver, ServerMessage, SessionEvents, SessionId, StepId } from '../../shared/protocol.js';
+import type { ClientMessage, CurrentSession, Driver, ServerMessage, StepId } from '../../shared/protocol.js';
 import { LineJoiner, linesOf, type LogLine } from '../../shared/transcript.js';
 import type { CommandState, SessionState, LogEntry, ParsedCommand, CommandList, CommandListSummary, ConnectionInput, SavedConnection, SavedConnectionSummary } from '../../shared/types.js';
 import { parseCommandList } from '../../shared/command-parser.js';
@@ -80,6 +80,8 @@ const btnSaveConnection = document.getElementById('btn-save-connection') as HTML
 
 // Password dialog
 const passwordDialog = document.getElementById('password-dialog') as HTMLDialogElement;
+const hostKeyDialog = document.getElementById('host-key-dialog') as HTMLDialogElement;
+const hostKeyText = document.getElementById('host-key-text') as HTMLPreElement;
 const connectPassword = document.getElementById('connect-password') as HTMLInputElement;
 const btnCancelPassword = document.getElementById('btn-cancel-password') as HTMLButtonElement;
 
@@ -285,7 +287,12 @@ type Decision =
   | { kind: 'approval'; step: StepId; password: boolean }
   | { kind: 'unresolved'; step: StepId; index: number | null };
 
-type Pending = Decision & { answerableAt: number };
+/**
+ * A decision on screen. `sent` once this page answered it: the server says
+ * whether the answer was taken (the state moves on) or refused (`error`), and
+ * the decision stays on screen until then.
+ */
+type Pending = Decision & { answerableAt: number; sent: boolean };
 
 /**
  * One connection to a shell: its socket (control messages as JSON, terminal
@@ -316,12 +323,10 @@ class RunSession {
   private shownStep: StepId | null = null;
   /** Whether the server has taken this page as one that watches (`watching`). */
   private watched = false;
-  /** The watched session, as `watching` names it. */
-  private sessionId: SessionId | null = null;
-  /** The list a watched session runs, once known. */
-  private list = '';
-  /** Whether the secret dialog is open for this session's connection. */
-  private askingSecret = false;
+  /** The list a watched session runs, once its run has loaded one. */
+  private list: string | null = null;
+  /** The question of this session's connection a dialog is open for. */
+  private asking: StepId | null = null;
 
   constructor(readonly role: { kind: 'drive'; connection: number | 'local'; secret: string | undefined; listId: number } | { kind: 'watch' }) {
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -365,6 +370,8 @@ class RunSession {
     const p = this.answer('approval');
     if (p?.kind !== 'approval') return;
     if (p.password) {
+      // Sent once and not kept: a refused password is typed again.
+      passwordField.value = '';
       this.send({ type: 'confirm-with-password', step: p.step, password });
     } else {
       this.send({ type: 'confirm', step: p.step });
@@ -424,18 +431,30 @@ class RunSession {
     return `${who} decides. You may abort the run, stop the command, or end the session.`;
   }
 
-  /** Takes the pending decision of `kind` if it can be answered now. */
+  /**
+   * Takes the pending decision of `kind` if it can be answered now, once.
+   * It stays on screen, its buttons off, until the server says what became
+   * of the answer: only the server knows whether the question is over.
+   */
   private answer(kind: Decision['kind']): Pending | null {
     const p = this.pending;
-    if (p?.kind !== kind || performance.now() < p.answerableAt) return null;
+    if (p?.kind !== kind || p.sent || performance.now() < p.answerableAt) return null;
+    p.sent = true;
+    setDecisionButtonsEnabled(false);
+    handDetector.stop();
+    return p;
+  }
+
+  /** The question on screen is over, as the server said: it goes. */
+  private dropDecision(): void {
+    this.shownStep = null;
     this.pending = null;
     hideDecisionBars();
-    return p;
   }
 
   /** Waits for the operator's answer to `decision`, from ANSWER_DELAY_MS on. */
   private ask(decision: Decision): void {
-    const p: Pending = { ...decision, answerableAt: performance.now() + ANSWER_DELAY_MS };
+    const p: Pending = { ...decision, answerableAt: performance.now() + ANSWER_DELAY_MS, sent: false };
     this.pending = p;
     setTimeout(() => {
       if (this.pending === p) setDecisionButtonsEnabled(true);
@@ -452,7 +471,7 @@ class RunSession {
     this.pending = null;
     this.shownStep = null;
     // The dialog is this session's whether or not it is still shown.
-    this.stopAskingSecret();
+    this.stopAsking();
     if (current !== this) return;
     hideDecisionBars();
     tts.stop();
@@ -466,10 +485,8 @@ class RunSession {
     switch (msg.type) {
       case 'watching':
         this.watched = true;
-        this.sessionId = msg.session;
         this.driver = msg.driver;
         this.phase = msg.connected ? 'running' : 'connecting';
-        this.list = msg.list;
         this.showWatchedTitle();
         break;
 
@@ -480,29 +497,36 @@ class RunSession {
 
       case 'prompt-secret': {
         if (!this.answersSecrets()) break;
-        this.askingSecret = true;
+        const { step } = msg;
+        this.asking = step;
         void askPassword(`The ${msg.what} for ${msg.connection}`).then((secret) => {
           // Closed because the question is over: nothing to answer.
-          if (current !== this || !this.askingSecret) return;
-          this.askingSecret = false;
-          this.send(secret !== null ? { type: 'give-secret', secret } : { type: 'decline', fingerprint: null });
+          if (current !== this || this.asking !== step) return;
+          this.asking = null;
+          this.send(secret !== null ? { type: 'give-secret', step, secret } : { type: 'decline', step });
         });
         break;
       }
 
       case 'prompt-host-key': {
         if (!this.answersSecrets()) break;
+        const { step } = msg;
+        this.asking = step;
         const question = msg.known
           ? `WARNING: the host key of ${msg.host} has changed.\n\nTrusted: ${msg.known}\nNow:     ${msg.fingerprint}\n\nThis can mean someone is intercepting the connection. Connect anyway and trust the new key?`
           : `First connection to ${msg.host}.\n\nHost key: ${msg.fingerprint}\n\nTrust this key and connect?`;
-        // Answers this key alone: a dialog answered after another page did
+        // Answers this question alone: one answered after another page did
         // is refused, and leaves the session that answer opened.
-        this.send(confirm(question) ? { type: 'trust-host-key', fingerprint: msg.fingerprint } : { type: 'decline', fingerprint: msg.fingerprint });
+        void askHostKey(question).then((trusted) => {
+          if (current !== this || this.asking !== step) return;
+          this.asking = null;
+          this.send(trusted ? { type: 'trust-host-key', step } : { type: 'decline', step });
+        });
         break;
       }
 
       case 'question-answered':
-        this.stopAskingSecret();
+        if (this.asking === msg.step) this.stopAsking();
         break;
 
       case 'disconnected':
@@ -511,23 +535,15 @@ class RunSession {
 
       case 'state-update':
         renderState(msg.state);
-        // A run started after this page came to watch: the session it watches names its list.
-        if (this.watching && !this.list && this.sessionId !== null) {
-          const id = this.sessionId;
-          void api<SessionEvents>('GET', `/api/sessions/${id}/events?after=${Number.MAX_SAFE_INTEGER}`).then(({ session }) => {
-            if (current !== this || !session.list) return;
-            this.list = session.list;
-            this.showWatchedTitle();
-          }).catch(() => {});
+        if (this.watching && msg.state.list !== this.list) {
+          this.list = msg.state.list;
+          this.showWatchedTitle();
         }
-        // A page that watches is not told when the driver answers: the
-        // decision it was shown is gone once the run no longer waits for it.
-        if (this.watching && msg.state.pendingStep !== this.shownStep) {
-          this.shownStep = null;
-          this.pending = null;
-          hideDecisionBars();
-        }
-        if (msg.state.phase === 'failed' || msg.state.phase === 'aborted') {
+        // The decision on screen is gone once the run no longer waits for
+        // it: answered here or elsewhere. Not before: an answer may be refused.
+        if (msg.state.pendingStep !== this.shownStep) this.dropDecision();
+        // The state says the run is over, however this page came to read it.
+        if (msg.state.phase === 'completed' || msg.state.phase === 'failed' || msg.state.phase === 'aborted') {
           this.pending = null;
           hideDecisionBars();
           showFinishButton();
@@ -566,22 +582,18 @@ class RunSession {
 
       case 'decision-withdrawn':
         if (this.pending?.step === msg.step || this.shownStep === msg.step) {
-          this.shownStep = null;
-          this.pending = null;
-          hideDecisionBars();
+          this.dropDecision();
           addLogEntry({ timestamp: new Date().toISOString(), level: 'warn', message: `Decision withdrawn: ${msg.reason}` });
         }
         break;
 
       case 'session-complete':
-        this.pending = null;
-        hideDecisionBars();
+        // What the run is now comes from the state (state-update); this event says how it went.
         addLogEntry({
           timestamp: new Date().toISOString(),
           level: 'info',
           message: msg.exitStatusesChecked ? '=== Run finished ===' : '=== Run finished (not every exit status was checked) ===',
         });
-        showFinishButton();
         break;
 
       case 'error':
@@ -592,15 +604,21 @@ class RunSession {
           break;
         }
         addLogEntry({ timestamp: new Date().toISOString(), level: 'error', message: msg.message });
+        // The answer this page sent was refused: the question stands, and may be answered again.
+        if (this.pending?.sent) {
+          this.pending.sent = false;
+          setDecisionButtonsEnabled(true);
+        }
         break;
     }
   }
 
-  /** Closes the secret dialog this session opened, answering nothing. */
-  private stopAskingSecret(): void {
-    if (!this.askingSecret) return;
-    this.askingSecret = false;
+  /** Closes the dialog this session opened for a question of its connection, answering nothing. */
+  private stopAsking(): void {
+    if (this.asking === null) return;
+    this.asking = null;
     if (passwordDialog.open) passwordDialog.close();
+    if (hostKeyDialog.open) hostKeyDialog.close();
   }
 
   private showWatchedTitle(): void {
@@ -857,10 +875,10 @@ async function refreshSessionBanner(): Promise<void> {
   sessionBanner.classList.toggle('hidden', !open);
   if (!open) return;
   const by = session.driver === 'program' ? 'A program' : 'Another page';
-  const list = session.list ? ` "${session.list}"` : ' a list';
+  const list = session.run?.list ? ` "${session.run.list}"` : ' a list';
   const run = session.run?.phase;
   sessionBannerText.textContent =
-    session.phase === 'connecting' ? `${by} is connecting${session.list ? ` to run "${session.list}"` : ''}.`
+    session.phase === 'connecting' ? `${by} is connecting.`
     : run === 'running' ? `${by} is running${list}.`
     : run === 'completed' || run === 'failed' || run === 'aborted' ? `${by} has a shell open; its run of${list} ${run === 'completed' ? 'completed' : run === 'failed' ? 'failed' : 'was aborted'}.`
     : `${by} has a shell open.`;
@@ -1147,6 +1165,20 @@ function askPassword(title = 'Enter Password'): Promise<string | null> {
   });
 }
 
+/**
+ * Asks whether to trust a host key, as `question` puts it. Resolves true only
+ * for Trust; closed any other way (Do not connect, Escape, the session's end),
+ * false.
+ */
+function askHostKey(question: string): Promise<boolean> {
+  hostKeyText.textContent = question;
+  hostKeyDialog.returnValue = '';
+  hostKeyDialog.showModal();
+  return new Promise((resolve) => {
+    hostKeyDialog.addEventListener('close', () => resolve(hostKeyDialog.returnValue === 'trust'), { once: true });
+  });
+}
+
 async function startExecution(conn: SavedConnectionSummary | null): Promise<void> {
   let secret: string | undefined;
   if (conn?.connectionType === 'ssh' && conn.authMethod === 'password') {
@@ -1184,6 +1216,7 @@ function openExecutionScreen(skin: string): void {
   hideDecisionBars();
   tts.stop();
   if (passwordDialog.open) passwordDialog.close();
+  if (hostKeyDialog.open) hostKeyDialog.close();
   terminal?.reset();
 
   terminalContainer.dataset.skin = skin;
@@ -1351,7 +1384,7 @@ function setupEventListeners(): void {
       btnHandToggle.style.opacity = '1';
       // A confirmation may already be waiting; watch for it right away.
       const p = current?.pending;
-      if (current && p?.kind === 'approval' && !p.password) watchForGesture(current, p.step);
+      if (current && p?.kind === 'approval' && !p.password && !p.sent) watchForGesture(current, p.step);
     } catch (err) {
       console.error('Hand gesture init failed:', err);
       addLogEntry({

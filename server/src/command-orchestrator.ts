@@ -24,12 +24,16 @@ import { Logger } from './logger.js';
 // nothing; the command still waits for input and the run keeps watching it.
 // A command that is skipped takes its password lines with it.
 //
-// A decision is about what was observed when it was asked. When the shell's
-// output shows that this is no longer so (the password prompt was replaced
-// by other output, or the prompt the operator was asked about returned), the
-// decision is withdrawn: the client is told, and an answer to it is rejected.
-// A password is sent only while the password prompt is still the last thing
-// the command printed.
+// A decision is about what was observed when it was asked, and is taken only
+// while that holds. How it ends is said where its cause is (`settle`):
+// answered; withdrawn, which everyone who was asked is told; or over with
+// the session, which its end tells everyone. It is withdrawn when the shell's
+// output shows it no longer applies (the password prompt was replaced by
+// other output, the prompt the operator was asked about returned), and when
+// an operation makes it moot (Abort Run, Stop Command). The state changes in
+// one place (`transition`), which refuses to leave a decision that ended in
+// none of these ways: no path can drop one silently. A password is sent only while the password
+// prompt is still the last thing the command printed.
 //
 // The end of a command is observed, never assumed. When neither prompt
 // appears within the timeout, the run does not send anything (it would go to
@@ -69,6 +73,12 @@ type Timer = ReturnType<typeof setTimeout>;
  */
 export type Refusal = string | null;
 
+/**
+ * How a decision stops being asked: answered; withdrawn, which is told; or
+ * over with the session, whose end (`disconnected`) tells it.
+ */
+type Ending = 'answered' | 'session-ended' | { withdrawn: string };
+
 type RunState =
   | { kind: 'ready' }
   | { kind: 'awaiting-prompt'; timer: Timer }
@@ -88,9 +98,16 @@ export interface OrchestratorOptions {
   promptTimeoutMs?: number;
   /** Reads the shell's exit-status reports; null for a shell set up to make none. */
   exitStatus?: ExitStatusReader | null;
+  /**
+   * Numbers the next decision. The session numbers every question it asks
+   * (its connection's too) in one sequence; a run alone counts from 1.
+   */
+  nextStep?: () => StepId;
 }
 
 export class CommandOrchestrator {
+  /** The name of the list loaded, once one is. */
+  private list: string | null = null;
   private commands: ParsedCommand[] = [];
   private statuses: CommandStatus[] = [];
   private outcomes: Array<CommandOutcome | undefined> = [];
@@ -99,7 +116,9 @@ export class CommandOrchestrator {
   private currentIndex = 0;
   private accumulatedComments: string[] = [];
   private state: RunState = { kind: 'ready' };
-  private lastStep: StepId = 0;
+  /** The decision `settle` ended, until the state moves on from it. */
+  private settled: StepId | null = null;
+  private readonly nextStep: () => StepId;
   private readonly promptTimeoutMs: number;
   private readonly exitStatus: ExitStatusReader | null;
   /** Whether this run checks exit statuses: decided at the prompt it starts from. */
@@ -114,6 +133,8 @@ export class CommandOrchestrator {
   ) {
     this.promptTimeoutMs = options.promptTimeoutMs ?? 30_000;
     this.exitStatus = options.exitStatus ?? null;
+    let last = 0;
+    this.nextStep = options.nextStep ?? (() => ++last);
     detector.onQuiet = () => this.onOutputQuiet();
   }
 
@@ -157,8 +178,9 @@ export class CommandOrchestrator {
    * once a run has started. A list the run cannot carry out is not refused:
    * the run fails, and the log says why.
    */
-  start(content: string): Refusal {
+  start(content: string, name: string): Refusal {
     if (this.state.kind !== 'ready') return 'The run has already started';
+    this.list = name;
     this.commands = parseCommandList(content);
     this.statuses = this.commands.map(() => 'pending');
     this.outcomes = this.commands.map(() => undefined);
@@ -174,7 +196,7 @@ export class CommandOrchestrator {
     const count = this.commands.filter((c) => c.type === 'command').length;
     this.logger.log('info', `Loaded ${count} commands`);
     this.logger.log('info', 'Run started, waiting for the shell prompt...');
-    this.state = { kind: 'awaiting-prompt', timer: this.promptTimer(null) };
+    this.transition({ kind: 'awaiting-prompt', timer: this.promptTimer(null) });
     this.broadcastState();
     // The prompt may already be on screen.
     this.onOutputQuiet();
@@ -184,6 +206,7 @@ export class CommandOrchestrator {
   confirm(step: StepId): Refusal {
     const s = this.state;
     if (s.kind !== 'awaiting-approval' || s.step !== step) return this.notPending(step);
+    this.settle('answered');
     this.logger.log('info', `Executing: ${this.commands[s.index].content}`);
     this.shell.write('\n');
     this.watch(s.index);
@@ -191,17 +214,18 @@ export class CommandOrchestrator {
   }
 
   /**
-   * Sends the password step `step` asks for. Refused if the command no
-   * longer asks for it; that also withdraws the question.
+   * Sends the password step `step` asks for. Refused, and nothing changes,
+   * if output came after the prompt: what the command shows once that output
+   * is quiet decides whether the question still stands (onOutputQuiet).
    */
   confirmPassword(step: StepId, password: string): Refusal {
     const s = this.state;
     if (s.kind !== 'awaiting-password' || s.step !== step) return this.notPending(step);
     // Checked again at the moment of sending: output may have arrived since.
     if (!this.detector.atPrompt('password-prompt')) {
-      this.expirePassword(s);
-      return `Did not send the password for step ${step}: the command is no longer asking for it`;
+      return `Did not send the password for step ${step}: the command printed more after asking for it`;
     }
+    this.settle('answered');
     this.shell.write(`${password}\n`);
     this.statuses[s.index] = 'completed';
     this.logger.log('command', `Sent the password (line ${this.commands[s.index].lineNumber})`);
@@ -212,12 +236,14 @@ export class CommandOrchestrator {
   skip(step: StepId): Refusal {
     const s = this.state;
     if (s.kind === 'awaiting-password' && s.step === step) {
+      this.settle('answered');
       this.statuses[s.index] = 'skipped';
       this.logger.log('warn', `Skipped the password (line ${this.commands[s.index].lineNumber}); the command may still be waiting for input`);
       this.watch(s.command);
       return null;
     }
     if (s.kind !== 'awaiting-approval' || s.step !== step) return this.notPending(step);
+    this.settle('answered');
     this.shell.write(CLEAR_LINE);
     this.statuses[s.index] = 'skipped';
     this.skipInputs(s.index, 'its command was skipped');
@@ -234,10 +260,12 @@ export class CommandOrchestrator {
   resolve(step: StepId, result: 'completed' | 'failed'): Refusal {
     const s = this.state;
     if (s.kind === 'awaiting-exit-decision' && s.step === step) {
+      this.settle('answered');
       this.complete(s.index, { result, basis: 'operator', exitStatus: s.exitStatus });
       return null;
     }
     if (s.kind !== 'unresolved' || s.step !== step) return this.notPending(step);
+    this.settle('answered');
     if (s.index === null) {
       if (result === 'completed') {
         this.logger.log('info', 'Operator confirmed the shell is ready');
@@ -259,6 +287,7 @@ export class CommandOrchestrator {
   abort(): void {
     const s = this.state;
     if (s.kind === 'finished') return;
+    this.settle({ withdrawn: 'the run was aborted' });
     if (s.kind === 'awaiting-approval') this.shell.write(CLEAR_LINE);
     this.logger.log('warn', 'Run aborted by the operator');
     this.finish('aborted');
@@ -272,23 +301,64 @@ export class CommandOrchestrator {
    * behind the run's back: Skip does that) and while the run waits for a
    * decision on a command that has returned to the prompt. Taken otherwise,
    * after the run is over too: a command Abort Run left running is stopped so.
+   *
+   * What was asked about the running command (its password, how it ended
+   * when no prompt came) was asked of a command Ctrl-C now changes: it is
+   * withdrawn at once, and the run watches the command afresh, from what the
+   * shell prints after Ctrl-C.
    */
   interrupt(): Refusal {
     const s = this.state;
     if (s.kind === 'awaiting-approval') return 'No command is running: the typed command awaits approval (Skip erases it)';
     if (s.kind === 'awaiting-exit-decision') return 'No command is running: the shell is at its prompt';
     // What the run knows runs: a command it is watching. Otherwise the shell's foreground, whatever it is.
-    const index = s.kind === 'executing' ? s.index : s.kind === 'awaiting-password' ? s.command : null;
+    const index = s.kind === 'executing' ? s.index : s.kind === 'awaiting-password' ? s.command : s.kind === 'unresolved' ? s.index : null;
     this.logger.log('warn', index === null ? 'Sent Ctrl-C to the shell' : `Sent Ctrl-C to the running command (line ${this.commands[index].lineNumber})`);
+    this.settle({ withdrawn: 'Ctrl-C was sent to the command' });
     this.shell.write('\x03');
+    if (s.kind === 'awaiting-password') {
+      this.statuses[s.index] = 'pending';
+      this.watch(s.command);
+    } else if (s.kind === 'unresolved' && s.index !== null) {
+      this.watch(s.index);
+    } else if (s.kind === 'unresolved') {
+      this.forgetObservations();
+      this.transition({ kind: 'awaiting-prompt', timer: this.promptTimer(null) });
+      this.broadcastState();
+    }
     return null;
   }
 
-  /** Stops all timers; the session is over. */
+  /** Stops all timers; the session is over, and so is what it asked, as its end says. */
   dispose(): void {
-    this.clearTimer();
     this.detector.dispose();
-    if (this.state.kind !== 'finished') this.state = { kind: 'finished', phase: 'aborted' };
+    this.settle('session-ended');
+    if (this.state.kind !== 'finished') this.transition({ kind: 'finished', phase: 'aborted' });
+  }
+
+  /**
+   * Ends the decision the run waits for, if any (see Ending). Said where the
+   * cause is, before the state moves on (see transition).
+   */
+  private settle(ending: Ending): void {
+    const s = this.state;
+    if (!('step' in s) || this.settled === s.step) return;
+    if (typeof ending === 'object') this.sendControl({ type: 'decision-withdrawn', step: s.step, reason: ending.withdrawn });
+    this.settled = s.step;
+  }
+
+  /**
+   * The one place the state changes. A decision the run waited for must
+   * have been settled first: leaving it otherwise is a fault of the run, and
+   * is thrown rather than left unsaid to those who were asked.
+   */
+  private transition(next: RunState): void {
+    const prev = this.state;
+    if ('step' in prev && this.settled !== prev.step && !('step' in next && next.step === prev.step)) {
+      throw new Error(`Step ${prev.step} was left neither answered nor withdrawn`);
+    }
+    if (prev.kind === 'awaiting-prompt' || prev.kind === 'executing') clearTimeout(prev.timer);
+    this.state = next;
   }
 
   /**
@@ -306,7 +376,7 @@ export class CommandOrchestrator {
   private watch(index: number): void {
     this.forgetObservations();
     this.statuses[index] = 'executing';
-    this.state = { kind: 'executing', index, timer: this.promptTimer(index) };
+    this.transition({ kind: 'executing', index, timer: this.promptTimer(index) });
     this.broadcastState();
   }
 
@@ -329,7 +399,7 @@ export class CommandOrchestrator {
     }
     if (s.kind === 'awaiting-prompt' || (s.kind === 'unresolved' && s.index === null)) {
       if (!this.detector.atPrompt('shell-prompt')) return;
-      this.withdraw('the shell prompt appeared');
+      this.settle({ withdrawn: 'the shell prompt appeared' });
       this.logger.log('info', 'Shell prompt detected');
       this.begin();
       return;
@@ -338,10 +408,10 @@ export class CommandOrchestrator {
     const index = s.index!;
     const input = this.nextInput(index);
     if (input !== undefined && this.detector.atPrompt('password-prompt')) {
-      this.withdraw('the command asked for a password');
+      this.settle({ withdrawn: 'the command asked for a password' });
       this.askPassword(index, input);
     } else if (this.detector.atPrompt('shell-prompt')) {
-      this.withdraw('the shell prompt returned');
+      this.settle({ withdrawn: 'the shell prompt returned' });
       this.ended(index);
     }
   }
@@ -383,10 +453,9 @@ export class CommandOrchestrator {
       this.complete(index, { result: 'completed', basis: 'exit-status', exitStatus });
       return;
     }
-    this.clearTimer();
-    const step = ++this.lastStep;
+    const step = this.nextStep();
     this.statuses[index] = 'exit-reported';
-    this.state = { kind: 'awaiting-exit-decision', step, index, exitStatus };
+    this.transition({ kind: 'awaiting-exit-decision', step, index, exitStatus });
     const line = this.commands[index].lineNumber;
     this.logger.log(
       'warn',
@@ -405,29 +474,20 @@ export class CommandOrchestrator {
    * kept: it is what the command is judged by next.
    */
   private expirePassword(s: Extract<RunState, { kind: 'awaiting-password' }>): void {
-    this.withdraw('the command is no longer asking for the password');
+    this.settle({ withdrawn: 'the command is no longer asking for the password' });
     this.statuses[s.index] = 'pending';
     this.logger.log('warn', `The password prompt is gone (line ${this.commands[s.index].lineNumber}); nothing was sent`);
     this.statuses[s.command] = 'executing';
-    this.state = { kind: 'executing', index: s.command, timer: this.promptTimer(s.command) };
+    this.transition({ kind: 'executing', index: s.command, timer: this.promptTimer(s.command) });
     this.broadcastState();
     this.onOutputQuiet();
   }
 
-  /** Tells the client that the decision it was asked for no longer applies. */
-  private withdraw(reason: string): void {
-    const s = this.state;
-    if (s.kind === 'awaiting-password' || s.kind === 'unresolved') {
-      this.sendControl({ type: 'decision-withdrawn', step: s.step, reason });
-    }
-  }
-
   private askPassword(command: number, index: number): void {
-    this.clearTimer();
-    const step = ++this.lastStep;
+    const step = this.nextStep();
     this.statuses[command] = 'executing';
     this.statuses[index] = 'confirming';
-    this.state = { kind: 'awaiting-password', step, index, command };
+    this.transition({ kind: 'awaiting-password', step, index, command });
     this.ask();
     this.logger.log('info', `The command asks for a password (line ${this.commands[index].lineNumber})`);
     this.broadcastState();
@@ -442,9 +502,9 @@ export class CommandOrchestrator {
     const stillWaiting =
       (index === null && s.kind === 'awaiting-prompt') || (s.kind === 'executing' && s.index === index);
     if (!stillWaiting) return;
-    const step = ++this.lastStep;
+    const step = this.nextStep();
     const expecting = index === null ? 'shell-prompt' : this.expecting(index);
-    this.state = { kind: 'unresolved', step, index, expecting };
+    this.transition({ kind: 'unresolved', step, index, expecting });
     const seconds = this.promptTimeoutMs / 1000;
     if (index === null) {
       this.logger.log('warn', `No shell prompt detected within ${seconds} s. Check the prompt pattern.`);
@@ -458,7 +518,6 @@ export class CommandOrchestrator {
   }
 
   private complete(index: number, outcome: CommandOutcome): void {
-    this.clearTimer();
     this.outcomes[index] = outcome;
     this.skipInputs(index, 'the command did not ask for it');
     const line = this.commands[index].lineNumber;
@@ -495,7 +554,6 @@ export class CommandOrchestrator {
   }
 
   private advance(): void {
-    this.clearTimer();
     this.accumulatedComments = [];
 
     while (this.currentIndex < this.commands.length) {
@@ -509,13 +567,13 @@ export class CommandOrchestrator {
       if (cmd.type !== 'command') continue;
 
       this.currentIndex = index;
-      const step = ++this.lastStep;
+      const step = this.nextStep();
       const comments = [...this.accumulatedComments];
       this.statuses[index] = 'confirming';
       // Type the command without Enter, on an empty line, for the operator to review.
       this.shell.write(CLEAR_LINE + cmd.content);
       this.logger.log('command', `Typed: ${cmd.content}`);
-      this.state = { kind: 'awaiting-approval', step, index, comments };
+      this.transition({ kind: 'awaiting-approval', step, index, comments });
       this.ask();
       this.logger.log('info', `Awaiting confirmation: ${cmd.content} (line ${cmd.lineNumber})`);
       this.broadcastState();
@@ -547,14 +605,8 @@ export class CommandOrchestrator {
   }
 
   private finish(phase: 'completed' | 'failed' | 'aborted'): void {
-    this.clearTimer();
-    this.state = { kind: 'finished', phase };
+    this.transition({ kind: 'finished', phase });
     this.broadcastState();
-  }
-
-  private clearTimer(): void {
-    const s = this.state;
-    if (s.kind === 'awaiting-prompt' || s.kind === 'executing') clearTimeout(s.timer);
   }
 
   private notPending(step: StepId): string {
@@ -567,6 +619,7 @@ export class CommandOrchestrator {
   snapshot(): SessionState {
     return {
       phase: this.currentPhase,
+      list: this.list,
       commands: this.commands.map((command, i) => ({
         command,
         status: this.statuses[i] ?? 'pending',

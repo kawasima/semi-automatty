@@ -6,7 +6,7 @@ import type { ParsedCommand, SessionState, LogEntry, CommandOutcome, PromptKind 
 //
 // A session has one driver. The browser page that opened it drives it over
 // its socket: control and terminal traffic share that socket and end
-// together. A program drives one through the HTTP API (/api/session) instead.
+// together. A program drives one through the HTTP API (/api/sessions) instead.
 // Any other page may watch the session (`watch`): it is shown what the
 // driver is shown, answers no decision, and may stop as the driver may
 // (`abort`, `interrupt`, `end-session`). Secrets, and the decisions that
@@ -25,10 +25,13 @@ import type { ParsedCommand, SessionState, LogEntry, CommandOutcome, PromptKind 
 export type Driver = 'browser' | 'program';
 
 /**
- * Identifies one decision the server asked for (an approval, a password, or
- * how to resolve a command whose end was not observed). Every answer names
- * the step it answers: an answer to a step that is no longer pending is
- * rejected, so one operator action can never act on a later step.
+ * Identifies one question the server asked: a decision of the run (an
+ * approval, a password, how a command ended) or a question of the connection
+ * (a host key, a secret). The server numbers them in one sequence across
+ * all its sessions, so a step names one question of one session. Every
+ * answer names the step it answers: an answer to a step that is no longer
+ * pending is rejected, so one action can never act on a later question, nor
+ * on another session's.
  */
 export type StepId = number;
 
@@ -40,15 +43,15 @@ export type ClientMessage =
    * passphrase.
    */
   | { type: 'connect'; connection: number | 'local'; secret?: string }
-  /** Trusts the host key the server asked about; the fingerprint names it. */
-  | { type: 'trust-host-key'; fingerprint: string }
+  /** Trusts the host key that `step` (prompt-host-key) asked about. */
+  | { type: 'trust-host-key'; step: StepId }
   /**
-   * Answers no to a question of the connection attempt: the host key named
-   * (`fingerprint`), or the secret (`fingerprint` null). The attempt ends.
-   * Refused once that question is no longer asked, so a dialog left open on
-   * another page cannot end the session that the answer opened.
+   * Answers no to the question `step` of the connection attempt (the host
+   * key, or the secret). The attempt ends. Refused once that question is no
+   * longer asked, so a dialog left open on another page cannot end the
+   * session that the answer opened.
    */
-  | { type: 'decline'; fingerprint: string | null }
+  | { type: 'decline'; step: StepId }
   | { type: 'disconnect' }
   /** Loads the saved command list and starts the run. Valid once, after `connected`. */
   | { type: 'start'; listId: number }
@@ -72,8 +75,8 @@ export type ClientMessage =
    * happened in it, then everything that happens next.
    */
   | { type: 'watch' }
-  /** From a page that watches: the secret a program's connection waits for (prompt-secret). */
-  | { type: 'give-secret'; secret: string };
+  /** From a page that watches: the secret a program's connection asked for in `step` (prompt-secret). */
+  | { type: 'give-secret'; step: StepId; secret: string };
 
 // Server -> Client
 export type ServerMessage =
@@ -82,11 +85,11 @@ export type ServerMessage =
   /**
    * The SSH host presented a key other than the one trusted for this
    * connection (`known` is null on the first connection). The connection
-   * waits for `trust-host-key` or `disconnect`. Trust is stored for `host`
+   * waits for `trust-host-key` or `decline`. Trust is stored for `host`
    * only: if the connection was given another address or deleted meanwhile,
    * the attempt ends instead.
    */
-  | { type: 'prompt-host-key'; host: string; fingerprint: string; known: string | null }
+  | { type: 'prompt-host-key'; step: StepId; host: string; fingerprint: string; known: string | null }
   | { type: 'prompt-confirm'; step: StepId; command: ParsedCommand; comments: string[] }
   /**
    * The running command asked for a password; `command` is the password line
@@ -109,9 +112,11 @@ export type ServerMessage =
    */
   | { type: 'prompt-exit-status'; step: StepId; index: number; exitStatus: number | null }
   /**
-   * A decision the server asked for no longer applies: what it was about
-   * changed (the password prompt went away, the prompt returned). An answer
-   * to `step` is rejected from now on.
+   * A decision the run asked for no longer applies: what it was about
+   * changed (the password prompt went away, the prompt returned), or an
+   * operation made it moot (Abort Run, Stop Command). An answer to `step` is
+   * rejected from now on. A question still open when the session ends is
+   * over with it (`disconnected`).
    */
   | { type: 'decision-withdrawn'; step: StepId; reason: string }
   | { type: 'command-complete'; index: number; outcome: CommandOutcome }
@@ -122,29 +127,43 @@ export type ServerMessage =
    * The connection a program opened needs the SSH password, or the private
    * key's passphrase, and waits for a page that watches to give it.
    */
-  | { type: 'prompt-secret'; what: 'password' | 'passphrase'; connection: string }
+  | { type: 'prompt-secret'; step: StepId; what: 'password' | 'passphrase'; connection: string }
   /**
-   * This socket now watches the session `driver` drives, running `list`
-   * (empty until a list is started), `connected` or still connecting. What
-   * happened so far follows: the log, the run's state, the terminal, and the
-   * decision or question it waits for, if any.
+   * This socket now watches the session `driver` drives, `connected` or
+   * still connecting. What happened so far follows: the log, the run's state
+   * (the list it runs among it), the terminal, and the question it waits
+   * for, if any.
    */
-  | { type: 'watching'; session: SessionId; driver: Driver; list: string; connected: boolean }
+  | { type: 'watching'; session: SessionId; driver: Driver; connected: boolean }
   | { type: 'connected' }
   /**
-   * A page answered the question of the connection attempt (prompt-secret,
-   * prompt-host-key): the other pages that were asked stop asking.
+   * A page answered question `step` of the connection attempt
+   * (prompt-secret, prompt-host-key): the other pages that were asked stop
+   * asking.
    */
-  | { type: 'question-answered' }
+  | { type: 'question-answered'; step: StepId }
   /** The session, or the attempt to open one, is over (including a failed connect). */
   | { type: 'disconnected'; reason: string };
 
-/** A prompt that asks the operator for a decision. */
+/** A prompt that asks the operator for a decision of the run. */
 export type Decision = Extract<ServerMessage, { type: 'prompt-confirm' | 'prompt-password' | 'prompt-unresolved' | 'prompt-exit-status' }>;
+
+/** A prompt that asks a person to answer for the connection. */
+export type ConnectionQuestion = Extract<ServerMessage, { type: 'prompt-host-key' | 'prompt-secret' }>;
+
+/** Any question a session waits on: at most one at a time. */
+export type Question = Decision | ConnectionQuestion;
 
 // HTTP, at /api/session and /api/sessions: what a program reads, and how it
 // drives a session it opened. Pages read the current session too, to offer
 // it for watching.
+//
+// A program names itself with a secret identity it keeps and sends with
+// every request (X-Semi-Automatty-Driver). The server records which identity
+// opened each session: the program asks the server which sessions are its
+// own and which of them it opened last, and never works it out from what it
+// kept itself. It drives a session by naming it (/api/sessions/:id/...), so
+// an answer meant for one session cannot act on another.
 //
 // A session keeps what happened in it as events, numbered from 1: every
 // message above except `state-update`, which is the state itself and is
@@ -161,18 +180,17 @@ export type SessionId = string;
 export interface SessionView {
   id: SessionId;
   driver: Driver;
-  /** The command list the run has loaded, once it has. */
-  list: string | null;
   phase: 'connecting' | 'open' | 'ended';
-  /** What a connection attempt waits for from a person. */
-  waitingFor: { kind: 'host-key'; host: string; fingerprint: string } | { kind: 'secret'; what: 'password' | 'passphrase' } | null;
-  /** The run, once a list was loaded: as it ended, for a session that has. */
+  /** The run, once a list was loaded (its name among it): as it ended, for a session that has. */
   run: SessionState | null;
-  /** The decision the run waits for. A password is a person's to give. */
-  pending: Decision | null;
+  /**
+   * The question the session waits on, as it was asked. A password, a
+   * secret and a host key are a person's to answer.
+   */
+  pending: Question | null;
   /** Why it ended, once it has. */
   ended: string | null;
-  /** Whether the token the request carries (X-Semi-Automatty-Driver) drives it, or drove it. */
+  /** Whether the identity the request carries (X-Semi-Automatty-Driver) opened it. */
   yours: boolean;
 }
 
@@ -198,8 +216,12 @@ export interface CurrentSession {
   session: SessionView | null;
 }
 
-/** POST /api/session: the session opened, and the token that names its driver. */
+/** GET /api/sessions: every session kept, in the order they were opened. */
+export interface SessionList {
+  sessions: SessionView[];
+}
+
+/** POST /api/sessions: the session opened for the identity the request carries. */
 export interface ProgramSession {
   session: SessionId;
-  token: string;
 }

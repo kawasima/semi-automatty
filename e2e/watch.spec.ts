@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 import { expect, type APIRequestContext, type Page, type WebSocketRoute } from '@playwright/test';
 import { test, createList, createLocalConnection, createSshConnection, runList, awaitingApproval, confirmBar, confirmCommand, commandItem, logList, type Named } from './support/app.js';
 import { startTestSshServer } from '../server/src/__tests__/support/test-ssh-server.js';
@@ -11,17 +12,17 @@ import type { SessionEvents, SessionView } from '../shared/protocol.js';
 const COMMANDS = ['# step one', 'echo ok-$((40+2))', 'echo two-$((1+1))'].join('\n');
 const SECRET = 'typed-by-a-person';
 
-/** A program on the HTTP API, as scripts/semi is. */
+/** A program on the HTTP API, as scripts/semi is: it names itself by a secret identity. */
 class Program {
-  private token = '';
+  private readonly headers = { 'X-Semi-Automatty-Driver': randomBytes(24).toString('hex') };
   private session = '';
 
   constructor(private readonly request: APIRequestContext) {}
 
   async start(connection: Named, list: Named): Promise<void> {
-    const res = await this.request.post('/api/session', { data: { connection: connection.id, list: list.id } });
+    const res = await this.request.post('/api/sessions', { data: { connection: connection.id, list: list.id }, headers: this.headers });
     expect(res.status()).toBe(201);
-    ({ token: this.token, session: this.session } = await res.json());
+    ({ session: this.session } = await res.json());
   }
 
   private async events(after: number): Promise<SessionEvents> {
@@ -44,7 +45,7 @@ class Program {
   }
 
   async answer(data: object): Promise<number> {
-    const res = await this.request.post('/api/session/answer', { data, headers: { 'X-Semi-Automatty-Driver': this.token } });
+    const res = await this.request.post(`/api/sessions/${this.session}/answer`, { data, headers: this.headers });
     return res.status();
   }
 
@@ -53,7 +54,7 @@ class Program {
   }
 
   async end(): Promise<void> {
-    await this.request.delete('/api/session', { headers: { 'X-Semi-Automatty-Driver': this.token } });
+    if (this.session) await this.request.delete(`/api/sessions/${this.session}`, { headers: this.headers });
   }
 }
 
@@ -103,15 +104,16 @@ test('a page watches a run a program drives, and may abort it', async ({ page, r
 
 test('a page that watches stops the command that runs, then ends the session', async ({ page, request }) => {
   const program = new Program(request);
-  await program.start(await createLocalConnection(request), await createList(request, 'sleep 30 && echo never-$((2+2))\necho next'));
+  // It says when it is in the foreground: Ctrl-C before then may reach the shell instead.
+  await program.start(await createLocalConnection(request), await createList(request, 'sh -c \'echo started-$((1+1)); exec sleep 30\' && echo never-$((2+2))\necho next'));
   try {
     await watch(page);
     expect(await program.answer({ type: 'confirm', step: await program.pendingStep('prompt-confirm') })).toBe(200);
-    await expect(commandItem(page, 'sleep 30')).toHaveClass(/status-executing/);
+    await expect(logList(page)).toContainText('started-2');
 
     await clickConfirmed(page, '#btn-stop-command');
     await expect(logList(page)).toContainText('Sent Ctrl-C to the running command (line 1)');
-    await expect(commandItem(page, 'sleep 30')).not.toHaveClass(/status-executing/);
+    await expect(commandItem(page, 'exec sleep 30')).not.toHaveClass(/status-executing/);
     await expect(logList(page)).not.toContainText('never-4');
 
     await clickConfirmed(page, '#btn-end-session');
@@ -172,6 +174,52 @@ test('a page watches a run another page drives, and is shown no button to answer
     await expect(logList(other)).toContainText('Session ended: Client disconnected');
   } finally {
     await other.close();
+  }
+});
+
+test('a page that watches is asked about the host key in a dialog the session\'s end closes', async ({ page, request }) => {
+  const sshd = await startTestSshServer();
+  const program = new Program(request);
+  try {
+    await program.start(await createSshConnection(request, sshd), await createList(request, 'echo remote'));
+    await page.goto('/');
+    await watchFromLists(page, 'A program is connecting');
+    await page.fill('#connect-password', sshd.password);
+    await page.click('#btn-submit-password');
+    await expect(page.locator('#host-key-dialog')).toHaveAttribute('open', '');
+    await expect(page.locator('#host-key-text')).toContainText(`First connection to 127.0.0.1:${sshd.port}`);
+
+    await program.end();
+    await expect(logList(page)).toContainText('Session ended: Ended by the program that drove it');
+    await expect(page.locator('#host-key-dialog')).not.toHaveAttribute('open', '');
+  } finally {
+    await program.end();
+    await sshd.close();
+  }
+});
+
+test('a page that watches shows a run as over from its state, without the event that said so', async ({ page, request }) => {
+  // The page's socket loses every session-complete: the state alone says the run is over.
+  await page.routeWebSocket(/\/ws\/session$/, (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((message) => {
+      if (typeof message === 'string' && JSON.parse(message).type === 'session-complete') return;
+      ws.send(message);
+    });
+  });
+  const program = new Program(request);
+  await program.start(await createLocalConnection(request), await createList(request, 'echo done-$((2+2))'));
+  try {
+    const step = await program.pendingStep('prompt-confirm');
+    await watch(page);
+    await expect(confirmCommand(page)).toHaveText('$ echo done-$((2+2))');
+    expect(await program.answer({ type: 'confirm', step })).toBe(200);
+    await expect(page.locator('#btn-finish')).toBeVisible();
+    await expect(confirmBar(page)).toBeHidden();
+    // What the page adds on that event alone.
+    await expect(logList(page)).not.toContainText('=== Run finished');
+  } finally {
+    await program.end();
   }
 });
 

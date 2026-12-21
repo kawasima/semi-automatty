@@ -5,7 +5,7 @@ import {
   getAllConnections, getConnection, createConnection, updateConnection, deleteConnection, publicConnection,
 } from './db.js';
 import {
-  InvalidInput, id, listInput, copyInput, connectionInput, isOwnOrigin, programStartInput, programAnswerInput, eventsQuery, sessionId,
+  InvalidInput, id, listInput, copyInput, connectionInput, isOwnOrigin, programStartInput, programAnswerInput, programIdentity, eventsQuery, sessionId,
 } from './input.js';
 import { NoSuchSession, Refused, type SessionHub } from './session-hub.js';
 import type { ConnectionInput } from '../../shared/types.js';
@@ -17,19 +17,17 @@ function found<T>(value: T | undefined): T {
   return value;
 }
 
-/** The header a program names itself the session's driver by. */
+/** The header a program sends its identity in. */
 export const DRIVER_HEADER = 'x-semi-automatty-driver';
 
-function driverToken(req: Request): string {
-  const token = req.headers[DRIVER_HEADER];
-  if (typeof token !== 'string' || token === '') throw new InvalidInput(`${DRIVER_HEADER} is required`);
-  return token;
+/** The identity of the program that drives, or wants to. */
+function driver(req: Request): string {
+  return programIdentity(req.headers[DRIVER_HEADER]);
 }
 
-/** The token a reader may send, to be told whether it drives what it reads. */
-function readerToken(req: Request): string {
-  const token = req.headers[DRIVER_HEADER];
-  return typeof token === 'string' ? token : '';
+/** The identity a reader may send, to be told which sessions it opened. */
+function reader(req: Request): string {
+  return req.headers[DRIVER_HEADER] === undefined ? '' : driver(req);
 }
 
 export function createApp(options: { clientDistDir: string; hub: SessionHub }): express.Express {
@@ -116,11 +114,14 @@ export function createApp(options: { clientDistDir: string; hub: SessionHub }): 
     res.status(204).end();
   });
 
-  // The session, for a program: read it, or drive one it opened. The token
-  // POST returns names the program as its driver in the header below.
-  // Anyone reads; a program that sends its token is told whether it drives.
+  // Sessions: anyone reads them; a program that sends its identity in the
+  // header is told which it opened, and drives those by naming them.
   app.get('/api/session', (req, res) => {
-    res.json(hub.current(readerToken(req)));
+    res.json(hub.current(reader(req)));
+  });
+
+  app.get('/api/sessions', (req, res) => {
+    res.json(hub.list(reader(req)));
   });
 
   app.get('/api/sessions/:id/events', async (req, res) => {
@@ -129,20 +130,23 @@ export function createApp(options: { clientDistDir: string; hub: SessionHub }): 
     // A client that went away stops the wait.
     const gone = new AbortController();
     res.on('close', () => gone.abort());
-    res.json(await hub.events(session, after, waitMs, readerToken(req), gone.signal));
+    res.json(await hub.events(session, after, waitMs, reader(req), gone.signal));
   });
 
-  app.post('/api/session', (req, res) => {
+  app.post('/api/sessions', (req, res) => {
+    const identity = driver(req);
     const { connection, list } = programStartInput(req.body);
-    res.status(201).json(hub.startForProgram(connection, list));
+    res.status(201).json(hub.startForProgram(identity, connection, list));
   });
 
-  app.post('/api/session/answer', (req, res) => {
-    res.json(hub.fromProgram(driverToken(req), programAnswerInput(req.body)));
+  app.post('/api/sessions/:id/answer', (req, res) => {
+    const identity = driver(req);
+    res.json(hub.fromProgram(identity, sessionId(req.params.id), programAnswerInput(req.body)));
   });
 
-  app.delete('/api/session', (req, res) => {
-    hub.fromProgram(driverToken(req), { type: 'disconnect' });
+  app.delete('/api/sessions/:id', (req, res) => {
+    const identity = driver(req);
+    hub.fromProgram(identity, sessionId(req.params.id), { type: 'disconnect' });
     res.status(204).end();
   });
 

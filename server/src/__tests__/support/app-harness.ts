@@ -23,7 +23,7 @@ export interface AppHarness {
  * (default 20 ms here: a test shell prints a few bytes at once).
  */
 /** Starts the app; on `port` to stand for a restart of one that listened there. */
-export async function startApp(options: { promptTimeoutMs?: number; quietMs?: number; port?: number } = {}): Promise<AppHarness> {
+export async function startApp(options: { promptTimeoutMs?: number; quietMs?: number; maxEvents?: number; port?: number } = {}): Promise<AppHarness> {
   const { port: wanted = 0, ...hubOptions } = options;
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-it-'));
   initDB(dataDir);
@@ -90,7 +90,7 @@ export class SessionClient {
       const msg = JSON.parse(raw.toString()) as ServerMessage;
       this.messages.push(msg);
       if (msg.type === 'prompt-host-key' && this.trustHostKeys) {
-        this.send({ type: 'trust-host-key', fingerprint: msg.fingerprint });
+        this.send({ type: 'trust-host-key', step: msg.step });
       }
       for (const w of this.waiters.splice(0)) w();
     });
