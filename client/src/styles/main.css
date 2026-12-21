@@ -436,6 +436,42 @@ html, body {
   gap: 8px;
 }
 
+/* A decision a watching page is shown and does not give. */
+.read-only .confirm-buttons {
+  display: none;
+}
+
+.decision-owner {
+  display: none;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.read-only .decision-owner {
+  display: block;
+}
+
+/* Lists view: the session that is open, for a page to watch. */
+#session-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 8px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--yellow);
+  border-radius: 4px;
+  color: var(--yellow);
+  font-size: 13px;
+}
+
+#session-banner.hidden {
+  display: none;
+}
+
+#session-banner-text {
+  flex: 1;
+}
+
 /* Log Panel */
 #log-panel {
   width: 260px;

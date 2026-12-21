@@ -64,9 +64,13 @@ export type SessionPhase =
 
 export interface SessionState {
   phase: SessionPhase;
+  /** The name of the command list the run loaded, or null before it loaded one. */
+  list: string | null;
   commands: CommandState[];
   currentCommandIndex: number;
   accumulatedComments: string[];
+  /** The step of the decision the run waits for, or null when it waits for none. */
+  pendingStep: number | null;
 }
 
 export interface LogEntry {

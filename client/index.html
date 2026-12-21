@@ -32,7 +32,9 @@
       <button id="btn-save-list" type="button" class="hidden">Save</button>
       <button id="btn-cancel-edit" type="button" class="hidden">Cancel</button>
       <button id="btn-run" type="button" class="hidden">Run</button>
-      <button id="btn-abort" type="button" class="hidden">Abort</button>
+      <button id="btn-abort" type="button" class="hidden" title="Type nothing more. A command already running goes on.">Abort Run</button>
+      <button id="btn-stop-command" type="button" class="hidden" title="Send Ctrl-C to the command that runs.">Stop Command</button>
+      <button id="btn-end-session" type="button" class="hidden" title="Close the shell. The session ends for whoever drives it.">End Session</button>
       <button id="btn-finish" type="button" class="hidden">Finish</button>
     </div>
   </header>
@@ -40,6 +42,10 @@
   <!-- Screen: List management -->
   <main id="list-screen">
     <div id="lists-view">
+      <div id="session-banner" class="hidden">
+        <span id="session-banner-text"></span>
+        <button id="btn-watch" type="button">Watch</button>
+      </div>
       <div id="lists-container"></div>
     </div>
     <div id="detail-view" class="hidden">
@@ -69,6 +75,7 @@
           <button id="btn-confirm" type="button">OK (Enter)</button>
           <button id="btn-skip" type="button">Skip (S)</button>
         </div>
+        <div class="decision-owner"></div>
       </div>
       <div id="unresolved-bar" class="hidden">
         <div id="unresolved-message"></div>
@@ -76,6 +83,7 @@
           <button id="btn-mark-completed" type="button">Mark completed</button>
           <button id="btn-mark-failed" type="button">Mark failed</button>
         </div>
+        <div class="decision-owner"></div>
       </div>
     </section>
 
@@ -181,6 +189,17 @@
   </dialog>
 
   <!-- New Command List Dialog (name only) -->
+  <dialog id="host-key-dialog">
+    <form method="dialog">
+      <h2>Host key</h2>
+      <pre id="host-key-text"></pre>
+      <div class="form-actions">
+        <button type="submit" id="btn-decline-host-key" value="decline">Do not connect</button>
+        <button type="submit" id="btn-trust-host-key" value="trust">Trust and connect</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="editor-dialog">
     <h2 id="editor-title">New Command List</h2>
     <div class="form-group">

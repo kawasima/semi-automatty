@@ -306,7 +306,7 @@ describe('exit statuses from a real shell', () => {
     it.skipIf(skipMissing || reports)('says so, and refuses a list that requires them, when the shell does not report them', async () => {
       await openSession(connection());
       client.start(['#!require-exit-status', 'echo never-run'].join('\n'));
-      expect((await client.next('error')).message).toMatch(/requires exit statuses, and the shell did not report/);
+      expect((await client.next('log', (m) => m.entry.level === 'error')).entry.message).toMatch(/requires exit statuses, and the shell did not report/);
       await client.next('state-update', (m) => m.state.phase === 'failed');
       expect(client.loggedOutput()).not.toContain('never-run');
     });
@@ -579,7 +579,7 @@ describe('SSH session', () => {
     const connection = saved();
     await openSession(connection, sshd.password);
     const asked = client.messages.filter((m) => m.type === 'prompt-host-key');
-    expect(asked).toEqual([{ type: 'prompt-host-key', host: `127.0.0.1:${sshd.port}`, fingerprint: expect.stringMatching(/^SHA256:/), known: null }]);
+    expect(asked).toEqual([{ type: 'prompt-host-key', step: expect.any(Number), host: `127.0.0.1:${sshd.port}`, fingerprint: expect.stringMatching(/^SHA256:/), known: null }]);
     client.send({ type: 'disconnect' });
     await client.next('disconnected');
 
@@ -607,8 +607,9 @@ describe('SSH session', () => {
       expect(asked.known).toBe((trusted as { fingerprint: string }).fingerprint);
       expect(asked.fingerprint).not.toBe(asked.known);
 
-      client.send({ type: 'trust-host-key', fingerprint: 'SHA256:something-else' });
-      expect((await client.next('error')).message).toBe('No such host key is awaiting a decision');
+      // An answer to the question of the earlier connection trusts nothing here.
+      client.send({ type: 'trust-host-key', step: (trusted as { step: number }).step });
+      expect((await client.next('error')).message).toBe(`Question ${(trusted as { step: number }).step} is not awaiting your answer`);
       client.send({ type: 'disconnect' });
       await client.next('disconnected');
       await expect.poll(() => impostor.events).toContain('connection:closed');
@@ -630,7 +631,7 @@ describe('SSH session', () => {
     client.send({ type: 'connect', connection, secret: sshd.password });
     const asked = await client.next('prompt-host-key');
     change(connection);
-    client.send({ type: 'trust-host-key', fingerprint: asked.fingerprint });
+    client.send({ type: 'trust-host-key', step: asked.step });
     expect((await client.next('disconnected')).reason).toMatch(/no longer this connection's address/);
     expect(sshd.events.filter((e) => e.startsWith('auth:'))).toEqual([]);
     expect(getConnection(connection)?.hostKey).toBeUndefined();

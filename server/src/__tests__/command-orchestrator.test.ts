@@ -34,7 +34,7 @@ function setup(promptPattern?: string, exitStatus: ExitStatusReader | null = nul
   const shell = createMockShell();
   const detector = new PromptDetector(promptPattern, QUIET_MS);
   const messages: ServerMessage[] = [];
-  const orchestrator = new CommandOrchestrator(shell, detector, (m) => messages.push(m), new Logger(), {
+  const orchestrator = new CommandOrchestrator(shell, detector, (m) => messages.push(m), new Logger((entry) => messages.push({ type: 'log', entry })), {
     promptTimeoutMs: TIMEOUT_MS,
     exitStatus,
   });
@@ -55,10 +55,15 @@ function setup(promptPattern?: string, exitStatus: ExitStatusReader | null = nul
   return { orchestrator, shell, detector, messages, output, of, lastState };
 }
 
+/** What the log says at level error: why a run failed. */
+function errorLogs(of: ReturnType<typeof setup>['of']): string[] {
+  return of('log').filter((m) => m.entry.level === 'error').map((m) => m.entry.message);
+}
+
 /** Starts `commands` and answers the first prompt. */
 function started(commands: string, promptPattern?: string) {
   const t = setup(promptPattern);
-  t.orchestrator.start(commands);
+  t.orchestrator.start(commands, 'list');
   t.output('$ ');
   return t;
 }
@@ -70,7 +75,7 @@ describe('CommandOrchestrator', () => {
   describe('waiting for the first prompt', () => {
     it('starts commands once the prompt is shown and output is quiet', () => {
       const { orchestrator, shell, detector, of } = setup();
-      orchestrator.start('echo hello');
+      orchestrator.start('echo hello', 'hello');
       expect(orchestrator.currentPhase).toBe('running');
       detector.output('$ ');
       expect(shell.typed()).toEqual([]); // still arriving
@@ -81,7 +86,7 @@ describe('CommandOrchestrator', () => {
 
     it('counts output that only moves the cursor as output, not as quiet', () => {
       const { orchestrator, shell, detector } = setup();
-      orchestrator.start('echo hello');
+      orchestrator.start('echo hello', 'hello');
       detector.output('$ ');
       vi.advanceTimersByTime(QUIET_MS - 10);
       detector.output('');
@@ -93,7 +98,7 @@ describe('CommandOrchestrator', () => {
 
     it('does not take a prompt for one while the output ends inside a sequence', () => {
       const { orchestrator, shell, output } = setup();
-      orchestrator.start('echo hello');
+      orchestrator.start('echo hello', 'hello');
       output('$ \x1b[');
       expect(shell.typed()).toEqual([]);
       output('K');
@@ -104,7 +109,7 @@ describe('CommandOrchestrator', () => {
       const { orchestrator, shell, output } = setup();
       output('$ ');
       orchestrator.terminalInput(Buffer.from('make\r'));
-      orchestrator.start('echo hello');
+      orchestrator.start('echo hello', 'hello');
       expect(shell.typed()).toEqual([]);
       output('make\r\nbuilding\r\n$ ');
       expect(shell.typed()).toEqual(['echo hello']);
@@ -112,7 +117,7 @@ describe('CommandOrchestrator', () => {
 
     it('does not take a prompt-like line for the prompt while more output follows', () => {
       const { orchestrator, shell, detector } = setup();
-      orchestrator.start('echo hello');
+      orchestrator.start('echo hello', 'hello');
       detector.output('$ ');
       vi.advanceTimersByTime(QUIET_MS - 10);
       detector.output('Last login: today\n');
@@ -123,21 +128,21 @@ describe('CommandOrchestrator', () => {
     it('uses a prompt that was printed before start', () => {
       const { orchestrator, shell, output } = setup();
       output('Welcome\r\n$ ');
-      orchestrator.start('echo hello');
+      orchestrator.start('echo hello', 'hello');
       expect(shell.typed()).toContain('echo hello');
     });
 
     it('ignores a prompt that is no longer the end of the output', () => {
       const { orchestrator, shell, output } = setup();
       output('$ \r\nThis system will reboot in 5 minutes\r\n');
-      orchestrator.start('echo hello');
+      orchestrator.start('echo hello', 'hello');
       vi.advanceTimersByTime(QUIET_MS);
       expect(shell.typed()).toEqual([]);
     });
 
     it('starts only once, however often output goes quiet', () => {
       const { orchestrator, shell, output } = setup();
-      orchestrator.start('echo hello');
+      orchestrator.start('echo hello', 'hello');
       output('$ ');
       output('');
       vi.advanceTimersByTime(TIMEOUT_MS);
@@ -145,16 +150,18 @@ describe('CommandOrchestrator', () => {
     });
 
     it('rejects a second start', () => {
-      const { orchestrator, shell, output, of } = started('echo hello');
-      orchestrator.start('echo other');
+      const { orchestrator, shell, output, messages } = started('echo hello');
+      const before = messages.length;
+      expect(orchestrator.start('echo other', 'other')).toBe('The run has already started');
+      // A refusal is the answer to whoever asked: nothing is broadcast or logged.
+      expect(messages).toHaveLength(before);
       output('$ ');
-      expect(of('error').at(-1)?.message).toBe('The run has already started');
       expect(shell.typed()).toHaveLength(1);
     });
 
     it('asks the operator, instead of typing, when no prompt appears in time', () => {
       const { orchestrator, shell, of } = setup();
-      orchestrator.start('echo hello');
+      orchestrator.start('echo hello', 'hello');
       vi.advanceTimersByTime(TIMEOUT_MS);
       expect(shell.typed()).toEqual([]);
       const [unresolved] = of('prompt-unresolved');
@@ -166,7 +173,7 @@ describe('CommandOrchestrator', () => {
 
     it('still starts if the prompt appears after the timeout', () => {
       const { orchestrator, shell, output } = setup();
-      orchestrator.start('echo hello');
+      orchestrator.start('echo hello', 'hello');
       vi.advanceTimersByTime(TIMEOUT_MS);
       output('$ ');
       expect(shell.typed()).toContain('echo hello');
@@ -174,7 +181,7 @@ describe('CommandOrchestrator', () => {
 
     it('stops the run when the operator gives up on the first prompt', () => {
       const { orchestrator, shell, of } = setup();
-      orchestrator.start('echo hello');
+      orchestrator.start('echo hello', 'hello');
       vi.advanceTimersByTime(TIMEOUT_MS);
       orchestrator.resolve(of('prompt-unresolved')[0].step, 'failed');
       expect(orchestrator.currentPhase).toBe('failed');
@@ -191,14 +198,14 @@ describe('CommandOrchestrator', () => {
       ['OSC 133 markers', '\x1b]133;A\x07kawasima@host ~> \x1b]133;B\x07'],
     ])('recognizes a prompt with %s', (_name, prompt) => {
       const { orchestrator, output, of } = setup();
-      orchestrator.start('echo hello');
+      orchestrator.start('echo hello', 'hello');
       output(prompt);
       expect(of('prompt-confirm')).toHaveLength(1);
     });
 
     it('uses a custom pattern', () => {
       const { orchestrator, output, of } = setup('mysql>\\s*$');
-      orchestrator.start('SELECT 1;');
+      orchestrator.start('SELECT 1;', 'list');
       output('$ ');
       expect(of('prompt-confirm')).toHaveLength(0);
       output('mysql> ');
@@ -224,11 +231,12 @@ describe('CommandOrchestrator', () => {
     });
 
     it('rejects an answer for another step and does nothing', () => {
-      const { orchestrator, shell, of } = started('echo hello');
+      const { orchestrator, shell, of, messages } = started('echo hello');
       const step = of('prompt-confirm')[0].step;
-      orchestrator.confirm(step + 1);
+      const before = messages.length;
+      expect(orchestrator.confirm(step + 1)).toMatch(new RegExp(`step ${step} is pending`));
       expect(shell.sent()).toEqual([]);
-      expect(of('error').at(-1)?.message).toMatch(new RegExp(`step ${step} is pending`));
+      expect(messages).toHaveLength(before);
     });
 
     it('accepts one approval per step: a repeated answer cannot approve the next command', () => {
@@ -237,9 +245,9 @@ describe('CommandOrchestrator', () => {
       orchestrator.confirm(first);
       output('one\r\n$ ');
       expect(of('prompt-confirm')).toHaveLength(2);
-      orchestrator.confirm(first); // late duplicate (second click, key repeat, gesture)
+      // A late duplicate (second click, key repeat, gesture).
+      expect(orchestrator.confirm(first)).toMatch(/is pending/);
       expect(shell.sent()).toHaveLength(1);
-      expect(of('error')).toHaveLength(1);
     });
 
     it('rejects skip while a command is running', () => {
@@ -262,7 +270,7 @@ describe('CommandOrchestrator', () => {
     it('blocks terminal input only while a typed command awaits approval', () => {
       const { orchestrator, output, of } = setup();
       expect(orchestrator.acceptsTerminalInput()).toBe(true);
-      orchestrator.start('echo hello');
+      orchestrator.start('echo hello', 'hello');
       output('$ ');
       expect(orchestrator.acceptsTerminalInput()).toBe(false);
       orchestrator.confirm(of('prompt-confirm')[0].step);
@@ -337,7 +345,7 @@ describe('CommandOrchestrator', () => {
     const exited = (status: number) => `\x1b]${STATUS_OSC};${NONCE};${status}\x07$ `;
     const reporting = (commands: string) => {
       const t = setup(undefined, new ExitStatusReader(NONCE));
-      t.orchestrator.start(commands);
+      t.orchestrator.start(commands, 'list');
       t.output(exited(0));
       return t;
     };
@@ -440,7 +448,7 @@ describe('CommandOrchestrator', () => {
 
     it('does not check them when no report came before the first prompt', () => {
       const t = setup(undefined, new ExitStatusReader(NONCE));
-      t.orchestrator.start('false\necho next');
+      t.orchestrator.start('false\necho next', 'list');
       t.output('$ ');
       t.orchestrator.confirm(t.of('prompt-confirm')[0].step);
       t.output('$ ');
@@ -450,10 +458,12 @@ describe('CommandOrchestrator', () => {
 
     it('refuses a list that requires them, having typed nothing', () => {
       const t = setup(undefined, new ExitStatusReader(NONCE));
-      t.orchestrator.start('#!require-exit-status\ntrue');
+      t.orchestrator.start('#!require-exit-status\ntrue', 'list');
       expect(t.orchestrator.currentPhase).toBe('running');
       t.output('$ ');
-      expect(t.of('error')[0].message).toMatch(/Line 1: this list requires exit statuses, and the shell did not report/);
+      // The run fails, and the log says why, for everyone.
+      expect(t.of('log').filter((m) => m.entry.level === 'error').map((m) => m.entry.message))
+        .toEqual([expect.stringMatching(/^Line 1: this list requires exit statuses, and the shell did not report/)]);
       expect(t.orchestrator.currentPhase).toBe('failed');
       expect(t.shell.typed()).toEqual([]);
     });
@@ -463,9 +473,10 @@ describe('CommandOrchestrator', () => {
       // The shell reported; then the operator ran something (exec sh) whose prompt reports nothing.
       t.output(`${report(0)}$ `);
       t.orchestrator.terminalInput(Buffer.from('exec sh\r'));
-      t.orchestrator.start('#!require-exit-status\ntrue');
+      t.orchestrator.start('#!require-exit-status\ntrue', 'list');
       t.output('exec sh\r\n$ ');
-      expect(t.of('error')[0].message).toMatch(/requires exit statuses/);
+      expect(t.of('log').some((m) => m.entry.level === 'error' && /requires exit statuses/.test(m.entry.message))).toBe(true);
+      expect(t.orchestrator.currentPhase).toBe('failed');
       expect(t.shell.typed()).toEqual([]);
     });
 
@@ -473,13 +484,13 @@ describe('CommandOrchestrator', () => {
       const t = setup(undefined, new ExitStatusReader(NONCE));
       t.orchestrator.terminalInput(Buffer.from('cd /tmp\r'));
       t.output(`cd /tmp\r\n${report(0)}$ `);
-      t.orchestrator.start('#!require-exit-status\ntrue');
+      t.orchestrator.start('#!require-exit-status\ntrue', 'list');
       expect(t.of('prompt-confirm')).toHaveLength(1);
     });
 
     it('decides at the prompt the operator confirms when none was detected', () => {
       const t = setup(undefined, new ExitStatusReader(NONCE));
-      t.orchestrator.start('#!require-exit-status\ntrue');
+      t.orchestrator.start('#!require-exit-status\ntrue', 'list');
       t.output(`${report(0)}ready? `);
       vi.advanceTimersByTime(TIMEOUT_MS);
       t.orchestrator.resolve(t.of('prompt-unresolved')[0].step, 'completed');
@@ -490,16 +501,17 @@ describe('CommandOrchestrator', () => {
   describe('directives', () => {
     it('refuses a list that requires exit statuses on a shell that does not report them', () => {
       const { orchestrator, shell, of } = setup();
-      orchestrator.start('#!require-exit-status\ntrue');
-      expect(of('error')[0].message).toMatch(/Line 1: this list requires exit statuses/);
+      // Taken, and the run fails on it: the log says why, for everyone.
+      expect(orchestrator.start('#!require-exit-status\ntrue', 'list')).toBeNull();
+      expect(errorLogs(of)).toEqual([expect.stringMatching(/Line 1: this list requires exit statuses/)]);
       expect(orchestrator.currentPhase).toBe('failed');
       expect(shell.typed()).toEqual([]);
     });
 
     it('refuses an unknown directive rather than taking it for a comment', () => {
       const { orchestrator, of } = setup();
-      orchestrator.start('#!require-exit-statuses\ntrue');
-      expect(of('error')[0].message).toMatch(/Line 1: unknown directive #!require-exit-statuses/);
+      expect(orchestrator.start('#!require-exit-statuses\ntrue', 'list')).toBeNull();
+      expect(errorLogs(of)).toEqual([expect.stringMatching(/Line 1: unknown directive #!require-exit-statuses/)]);
       expect(orchestrator.currentPhase).toBe('failed');
     });
 
@@ -568,9 +580,8 @@ describe('CommandOrchestrator', () => {
         expect(t.of('command-complete')[0]).toMatchObject({ index: 0, outcome: { basis: 'shell-prompt' } });
         expect(t.lastState().commands[2].status).toBe('skipped');
 
-        t.orchestrator.confirmPassword(prompt.step, 'secret');
+        expect(t.orchestrator.confirmPassword(prompt.step, 'secret')).toMatch(new RegExp(`step ${prompt.step}`));
         expect(t.shell.sent()).toEqual(['']);
-        expect(t.of('error').at(-1)!.message).toMatch(new RegExp(`step ${prompt.step}`));
         expect(t.shell.typed().at(-1)).toBe('echo after');
       });
 
@@ -594,13 +605,41 @@ describe('CommandOrchestrator', () => {
         const prompt = asked(t);
         t.shell.write.mockClear();
         t.detector.output('\r\nsudo: timed out reading password\r\n$ '); // not quiet yet
-        t.orchestrator.confirmPassword(prompt.step, 'secret');
+        const before = t.messages.length;
+        expect(t.orchestrator.confirmPassword(prompt.step, 'secret')).toMatch(/printed more after asking/);
+        // Refused, and nothing changed: what is shown once quiet decides.
         expect(t.shell.sent()).toEqual([]);
-        expect(t.of('decision-withdrawn')).toHaveLength(1);
+        expect(t.messages).toHaveLength(before);
         vi.advanceTimersByTime(QUIET_MS);
+        expect(t.of('decision-withdrawn')).toEqual([expect.objectContaining({ step: prompt.step })]);
         expect(t.of('command-complete')[0].index).toBe(0);
         expect(t.shell.sent()).toEqual([]);
       });
+
+      it('keeps asking when the command asks again after more output, and takes the answer then', () => {
+        const t = started(LIST);
+        const prompt = asked(t);
+        t.detector.output('\r\nSorry, try again.\r\nPassword: '); // not quiet yet
+        expect(t.orchestrator.confirmPassword(prompt.step, 'wrong')).not.toBeNull();
+        vi.advanceTimersByTime(QUIET_MS);
+        expect(t.of('decision-withdrawn')).toEqual([]);
+        expect(t.orchestrator.confirmPassword(prompt.step, 'secret')).toBeNull();
+        expect(t.shell.sent()).toEqual(['', 'secret']);
+      });
+    });
+
+    it('withdraws the password question at once when Ctrl-C is sent, and takes no answer to it', () => {
+      const t = started(LIST);
+      const prompt = asked(t);
+      expect(t.orchestrator.interrupt()).toBeNull();
+      expect(t.of('decision-withdrawn')).toEqual([{ type: 'decision-withdrawn', step: prompt.step, reason: 'Ctrl-C was sent to the command' }]);
+      expect(t.lastState()).toMatchObject({ pendingStep: null });
+      expect(t.orchestrator.confirmPassword(prompt.step, 'secret')).toMatch(/nothing is pending/);
+      expect(t.shell.sent()).toEqual(['']);
+      // The command is watched afresh: the prompt after Ctrl-C ends it, and the password line is not sent.
+      t.output('^C\r\n$ ');
+      expect(t.of('command-complete')[0]).toMatchObject({ index: 0 });
+      expect(t.lastState().commands[2].status).toBe('skipped');
     });
 
     it('skipping the password sends nothing and keeps watching the command', () => {
@@ -634,9 +673,9 @@ describe('CommandOrchestrator', () => {
 
     it('refuses a password line with no command above it', () => {
       const t = setup();
-      t.orchestrator.start('# first\n*****\necho x');
+      t.orchestrator.start('# first\n*****\necho x', 'list');
       expect(t.orchestrator.currentPhase).toBe('failed');
-      expect(t.of('error')[0].message).toBe('Line 2: ***** must follow the command that asks for the password');
+      expect(errorLogs(t.of)).toEqual(['Line 2: ***** must follow the command that asks for the password']);
       t.output('$ ');
       expect(t.shell.typed()).toEqual([]);
     });
@@ -659,9 +698,124 @@ describe('CommandOrchestrator', () => {
       expect(shell.sent()).toEqual([]);
     });
 
+    it('aborts while a command runs without touching it: the command goes on', () => {
+      const { orchestrator, shell, of } = started('sleep 9\necho next');
+      orchestrator.confirm(of('prompt-confirm')[0].step);
+      orchestrator.abort();
+      expect(orchestrator.currentPhase).toBe('aborted');
+      expect(shell.cleared()).toBe(0);
+      expect(shell.write).not.toHaveBeenCalledWith('\x03');
+    });
+
+    it('stops the running command with Ctrl-C, and goes on observing it', () => {
+      const { orchestrator, shell, output, of, lastState } = started('sleep 9\necho next');
+      orchestrator.confirm(of('prompt-confirm')[0].step);
+      expect(orchestrator.interrupt()).toBeNull();
+      expect(shell.write).toHaveBeenLastCalledWith('\x03');
+      expect(orchestrator.currentPhase).toBe('running');
+      output('^C\r\n$ ');
+      // The prompt that came back ends the command; the run goes on.
+      expect(lastState().commands[0].status).not.toBe('executing');
+      expect(of('prompt-confirm')).toHaveLength(2);
+    });
+
+    it('withdraws the question how a command ended when Ctrl-C is sent, and watches it again', () => {
+      const { orchestrator, output, of, lastState } = started('sleep 99\necho next');
+      orchestrator.confirm(of('prompt-confirm')[0].step);
+      vi.advanceTimersByTime(TIMEOUT_MS);
+      const asked = of('prompt-unresolved')[0];
+      expect(orchestrator.interrupt()).toBeNull();
+      expect(of('decision-withdrawn')).toEqual([expect.objectContaining({ step: asked.step })]);
+      expect(orchestrator.resolve(asked.step, 'completed')).toMatch(/nothing is pending/);
+      expect(lastState().commands[0].status).toBe('executing');
+      output('^C\r\n$ ');
+      expect(of('prompt-confirm')).toHaveLength(2);
+    });
+
+    it('withdraws the decision it waited for when the run is aborted', () => {
+      const { orchestrator, of } = started('echo hello');
+      const asked = of('prompt-confirm')[0];
+      orchestrator.abort();
+      expect(of('decision-withdrawn')).toEqual([{ type: 'decision-withdrawn', step: asked.step, reason: 'the run was aborted' }]);
+    });
+
+    describe('goes on only from what the shell prints after Ctrl-C', () => {
+      it('while a command runs: a prompt printed before it, not yet quiet, ends nothing', () => {
+        const t = started('sleep 99\necho next');
+        t.orchestrator.confirm(t.of('prompt-confirm')[0].step);
+        t.detector.output('\r\n$ '); // not quiet yet
+        t.orchestrator.interrupt();
+        vi.advanceTimersByTime(QUIET_MS);
+        expect(t.of('command-complete')).toEqual([]);
+        expect(t.of('prompt-confirm')).toHaveLength(1);
+        t.output('^C\r\n$ ');
+        expect(t.of('command-complete')).toHaveLength(1);
+        expect(t.of('prompt-confirm')).toHaveLength(2);
+      });
+
+      it('while the run waits for the first prompt: a prompt printed before it starts nothing', () => {
+        const t = setup();
+        t.orchestrator.start('echo hello', 'hello');
+        t.detector.output('$ '); // not quiet yet
+        t.orchestrator.interrupt();
+        vi.advanceTimersByTime(QUIET_MS);
+        expect(t.of('prompt-confirm')).toEqual([]);
+        t.output('^C\r\n$ ');
+        expect(t.of('prompt-confirm')).toHaveLength(1);
+      });
+
+      it('when the person presses Ctrl-C in the terminal, as when the run sends it', () => {
+        const t = started('sleep 99\necho next');
+        t.orchestrator.confirm(t.of('prompt-confirm')[0].step);
+        t.detector.output('\r\n$ '); // not quiet yet
+        t.orchestrator.terminalInput(Buffer.from('\x03'));
+        vi.advanceTimersByTime(QUIET_MS);
+        expect(t.of('command-complete')).toEqual([]);
+        t.output('^C\r\n$ ');
+        expect(t.of('command-complete')).toHaveLength(1);
+      });
+    });
+
+    it('leaves what it waited for to the end of the session to tell', () => {
+      const { orchestrator, of } = started('echo hello');
+      expect(orchestrator.pendingDecision()).not.toBeNull();
+      orchestrator.dispose();
+      expect(of('decision-withdrawn')).toEqual([]);
+      expect(orchestrator.pendingDecision()).toBeNull();
+    });
+
+    it('numbers its decisions as the session tells it', () => {
+      const shell = createMockShell();
+      const messages: ServerMessage[] = [];
+      let n = 40;
+      const orchestrator = new CommandOrchestrator(shell, new PromptDetector(undefined, QUIET_MS), (m) => messages.push(m), new Logger(() => {}), { nextStep: () => ++n });
+      orchestrator.start('echo hello', 'hello');
+      expect(orchestrator.pendingDecision()).toBeNull();
+      // No prompt in time: the first decision the run asks.
+      vi.advanceTimersByTime(TIMEOUT_MS);
+      expect(orchestrator.pendingDecision()).toMatchObject({ type: 'prompt-unresolved', step: 41 });
+    });
+
+    it('refuses Ctrl-C when no command runs', () => {
+      const { orchestrator, shell, messages } = started('echo hello');
+      const before = messages.length;
+      expect(orchestrator.interrupt()).toMatch(/awaits approval/);
+      expect(shell.write).not.toHaveBeenCalledWith('\x03');
+      expect(messages).toHaveLength(before);
+    });
+
+    it('stops with Ctrl-C a command that Abort Run left running', () => {
+      const { orchestrator, shell, of, messages } = started('sleep 9');
+      orchestrator.confirm(of('prompt-confirm')[0].step);
+      orchestrator.abort();
+      expect(orchestrator.interrupt()).toBeNull();
+      expect(shell.write).toHaveBeenLastCalledWith('\x03');
+      expect(messages.at(-1)).toMatchObject({ type: 'log', entry: { message: 'Sent Ctrl-C to the shell' } });
+    });
+
     it('stops its timers', () => {
       const { orchestrator, messages } = setup();
-      orchestrator.start('echo hello');
+      orchestrator.start('echo hello', 'hello');
       orchestrator.dispose();
       const count = messages.length;
       vi.advanceTimersByTime(TIMEOUT_MS * 2);

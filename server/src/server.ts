@@ -4,7 +4,10 @@ import {
   getAllLists, getList, createList, updateList, deleteList, duplicateList,
   getAllConnections, getConnection, createConnection, updateConnection, deleteConnection, publicConnection,
 } from './db.js';
-import { InvalidInput, id, listInput, copyInput, connectionInput, isOwnOrigin } from './input.js';
+import {
+  InvalidInput, id, listInput, copyInput, connectionInput, isOwnOrigin, programStartInput, programAnswerInput, programIdentity, eventsQuery, sessionId,
+} from './input.js';
+import { NoSuchSession, Refused, type SessionHub } from './session-hub.js';
 import type { ConnectionInput } from '../../shared/types.js';
 
 class NotFound extends Error {}
@@ -14,7 +17,21 @@ function found<T>(value: T | undefined): T {
   return value;
 }
 
-export function createApp(options: { clientDistDir: string }): express.Express {
+/** The header a program sends its identity in. */
+export const DRIVER_HEADER = 'x-semi-automatty-driver';
+
+/** The identity of the program that drives, or wants to. */
+function driver(req: Request): string {
+  return programIdentity(req.headers[DRIVER_HEADER]);
+}
+
+/** The identity a reader may send, to be told which sessions it opened. */
+function reader(req: Request): string {
+  return req.headers[DRIVER_HEADER] === undefined ? '' : driver(req);
+}
+
+export function createApp(options: { clientDistDir: string; hub: SessionHub }): express.Express {
+  const { hub } = options;
   const app = express();
   app.disable('x-powered-by');
 
@@ -97,6 +114,42 @@ export function createApp(options: { clientDistDir: string }): express.Express {
     res.status(204).end();
   });
 
+  // Sessions: anyone reads them; a program that sends its identity in the
+  // header is told which it opened, and drives those by naming them.
+  app.get('/api/session', (req, res) => {
+    res.json(hub.current(reader(req)));
+  });
+
+  app.get('/api/sessions', (req, res) => {
+    res.json(hub.list(reader(req)));
+  });
+
+  app.get('/api/sessions/:id/events', async (req, res) => {
+    const session = sessionId(req.params.id);
+    const { after, waitMs } = eventsQuery(req.query);
+    // A client that went away stops the wait.
+    const gone = new AbortController();
+    res.on('close', () => gone.abort());
+    res.json(await hub.events(session, after, waitMs, reader(req), gone.signal));
+  });
+
+  app.post('/api/sessions', (req, res) => {
+    const identity = driver(req);
+    const { connection, list } = programStartInput(req.body);
+    res.status(201).json(hub.startForProgram(identity, connection, list));
+  });
+
+  app.post('/api/sessions/:id/answer', (req, res) => {
+    const identity = driver(req);
+    res.json(hub.fromProgram(identity, sessionId(req.params.id), programAnswerInput(req.body)));
+  });
+
+  app.delete('/api/sessions/:id', (req, res) => {
+    const identity = driver(req);
+    hub.fromProgram(identity, sessionId(req.params.id), { type: 'disconnect' });
+    res.status(204).end();
+  });
+
   // SPA fallback (Express v5 syntax)
   app.get('/{*splat}', (_req, res) => {
     res.sendFile(path.join(clientDist, 'index.html'));
@@ -107,7 +160,9 @@ export function createApp(options: { clientDistDir: string }): express.Express {
   app.use((err: Error & { status?: number; type?: string }, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof InvalidInput) {
       res.status(400).json({ error: err.message });
-    } else if (err instanceof NotFound) {
+    } else if (err instanceof Refused) {
+      res.status(409).json({ error: err.message });
+    } else if (err instanceof NotFound || err instanceof NoSuchSession) {
       res.status(404).json({ error: err.message });
     } else if (err.type === 'entity.parse.failed' || err.type === 'entity.too.large') {
       // From express.json().

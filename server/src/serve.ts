@@ -2,16 +2,18 @@ import http from 'http';
 import type { ServerConfig } from './config.js';
 import { createApp } from './server.js';
 import { setupWebSocket } from './ws-handler.js';
+import { SessionHub } from './session-hub.js';
 import { initDB } from './db.js';
 
 /** Starts the application. Imports native modules: load it after the runtime check. */
 export function serve(config: ServerConfig): void {
   initDB(config.dataDir);
 
-  const app = createApp({ clientDistDir: config.clientDistDir });
+  const hub = new SessionHub();
+  const app = createApp({ clientDistDir: config.clientDistDir, hub });
   const httpServer = http.createServer(app);
 
-  setupWebSocket(httpServer);
+  setupWebSocket(httpServer, hub);
 
   httpServer.listen(config.port, config.host, () => {
     const address = httpServer.address();
