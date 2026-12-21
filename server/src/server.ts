@@ -5,9 +5,9 @@ import {
   getAllConnections, getConnection, createConnection, updateConnection, deleteConnection, publicConnection,
 } from './db.js';
 import {
-  InvalidInput, id, listInput, copyInput, connectionInput, isOwnOrigin, programStartInput, programAnswerInput, messagesQuery,
+  InvalidInput, id, listInput, copyInput, connectionInput, isOwnOrigin, programStartInput, programAnswerInput, eventsQuery, sessionId,
 } from './input.js';
-import { Refused, type SessionHub } from './session-hub.js';
+import { NoSuchSession, Refused, type SessionHub } from './session-hub.js';
 import type { ConnectionInput } from '../../shared/types.js';
 
 class NotFound extends Error {}
@@ -24,6 +24,12 @@ function driverToken(req: Request): string {
   const token = req.headers[DRIVER_HEADER];
   if (typeof token !== 'string' || token === '') throw new InvalidInput(`${DRIVER_HEADER} is required`);
   return token;
+}
+
+/** The token a reader may send, to be told whether it drives what it reads. */
+function readerToken(req: Request): string {
+  const token = req.headers[DRIVER_HEADER];
+  return typeof token === 'string' ? token : '';
 }
 
 export function createApp(options: { clientDistDir: string; hub: SessionHub }): express.Express {
@@ -112,18 +118,18 @@ export function createApp(options: { clientDistDir: string; hub: SessionHub }): 
 
   // The session, for a program: read it, or drive one it opened. The token
   // POST returns names the program as its driver in the header below.
+  // Anyone reads; a program that sends its token is told whether it drives.
   app.get('/api/session', (req, res) => {
-    // Anyone reads it; a program that sends its token is told whether it drives it.
-    const token = req.headers[DRIVER_HEADER];
-    res.json(hub.status(typeof token === 'string' ? token : ''));
+    res.json(hub.current(readerToken(req)));
   });
 
-  app.get('/api/session/messages', async (req, res) => {
-    const { after, waitMs } = messagesQuery(req.query);
+  app.get('/api/sessions/:id/events', async (req, res) => {
+    const session = sessionId(req.params.id);
+    const { after, waitMs } = eventsQuery(req.query);
     // A client that went away stops the wait.
     const gone = new AbortController();
     res.on('close', () => gone.abort());
-    res.json(await hub.messagesAfter(after, waitMs, gone.signal));
+    res.json(await hub.events(session, after, waitMs, readerToken(req), gone.signal));
   });
 
   app.post('/api/session', (req, res) => {
@@ -132,8 +138,7 @@ export function createApp(options: { clientDistDir: string; hub: SessionHub }): 
   });
 
   app.post('/api/session/answer', (req, res) => {
-    hub.fromProgram(driverToken(req), programAnswerInput(req.body));
-    res.json(hub.status(driverToken(req)));
+    res.json(hub.fromProgram(driverToken(req), programAnswerInput(req.body)));
   });
 
   app.delete('/api/session', (req, res) => {
@@ -153,7 +158,7 @@ export function createApp(options: { clientDistDir: string; hub: SessionHub }): 
       res.status(400).json({ error: err.message });
     } else if (err instanceof Refused) {
       res.status(409).json({ error: err.message });
-    } else if (err instanceof NotFound) {
+    } else if (err instanceof NotFound || err instanceof NoSuchSession) {
       res.status(404).json({ error: err.message });
     } else if (err.type === 'entity.parse.failed' || err.type === 'entity.too.large') {
       // From express.json().

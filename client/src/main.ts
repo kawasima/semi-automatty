@@ -1,5 +1,6 @@
 import { init, Terminal, FitAddon } from 'ghostty-web';
-import type { ClientMessage, Driver, ServerMessage, SessionStatus, StepId } from '../../shared/protocol.js';
+import type { ClientMessage, CurrentSession, Driver, ServerMessage, SessionEvents, SessionId, StepId } from '../../shared/protocol.js';
+import { LineJoiner, linesOf, type LogLine } from '../../shared/transcript.js';
 import type { CommandState, SessionState, LogEntry, ParsedCommand, CommandList, CommandListSummary, ConnectionInput, SavedConnection, SavedConnectionSummary } from '../../shared/types.js';
 import { parseCommandList } from '../../shared/command-parser.js';
 import { TTS } from './tts.js';
@@ -18,6 +19,8 @@ const btnSaveList = document.getElementById('btn-save-list') as HTMLButtonElemen
 const btnCancelEdit = document.getElementById('btn-cancel-edit') as HTMLButtonElement;
 const btnRun = document.getElementById('btn-run') as HTMLButtonElement;
 const btnAbort = document.getElementById('btn-abort') as HTMLButtonElement;
+const btnStopCommand = document.getElementById('btn-stop-command') as HTMLButtonElement;
+const btnEndSession = document.getElementById('btn-end-session') as HTMLButtonElement;
 const btnFinish = document.getElementById('btn-finish') as HTMLButtonElement;
 
 // Screens
@@ -145,8 +148,13 @@ tts.onSpeakStart = () => startLipSync();
 tts.onSpeakEnd = () => stopLipSync();
 const handDetector = new HandGestureDetector();
 let handEnabled = false;
+/** The log as it came: the download is made from it. */
 const logEntries: LogEntry[] = [];
-/** The log pane shows the latest entries; the download has all of them. */
+/** Joins the log into the lines the pane shows. */
+let logLines = new LineJoiner();
+/** The text of each line's row, for a line that goes on in the next entry. */
+let logRows = new WeakMap<LogLine, Text>();
+/** The log pane shows the latest lines; the download has all of them. */
 const MAX_LOG_ROWS = 2000;
 
 // --- REST API ---
@@ -242,6 +250,8 @@ function showScreen(screen: 'lists' | 'detail' | 'execution'): void {
   btnCancelEdit.classList.toggle('hidden', screen !== 'detail' || !isEditing);
   btnRun.classList.toggle('hidden', screen !== 'detail' || isEditing);
   btnAbort.classList.toggle('hidden', screen !== 'execution');
+  btnStopCommand.classList.toggle('hidden', screen !== 'execution');
+  btnEndSession.classList.toggle('hidden', screen !== 'execution');
   btnFinish.classList.add('hidden');
 
   // Mascot: show only on execution screen
@@ -307,7 +317,7 @@ class RunSession {
   /** Whether the server has taken this page as one that watches (`watching`). */
   private watched = false;
   /** The watched session, as `watching` names it. */
-  private sessionId: number | null = null;
+  private sessionId: SessionId | null = null;
   /** The list a watched session runs, once known. */
   private list = '';
   /** Whether the secret dialog is open for this session's connection. */
@@ -372,7 +382,17 @@ class RunSession {
     if (p) this.send({ type: 'resolve', step: p.step, result });
   }
 
-  /** Stops the run, or the connection attempt if it is not connected yet. */
+  /** Stop Command: Ctrl-C to the command that runs. The server refuses it when none does. */
+  interrupt(): void {
+    this.send({ type: 'interrupt' });
+  }
+
+  /** End Session: closes the shell; the server tells every page, this one too. */
+  endSession(): void {
+    this.send({ type: 'end-session' });
+  }
+
+  /** Abort Run: types nothing more; the connection attempt if it is not connected yet. */
   abort(): void {
     if (this.watching) {
       // The server stops the run, or the attempt, for whoever drives it.
@@ -400,7 +420,8 @@ class RunSession {
   /** Who answers a decision this page is shown and does not answer. */
   private decider(password: boolean): string {
     if (password) return 'The page that drives this run gives the password.';
-    return this.driver === 'program' ? 'The program that drives this run decides. You may abort it.' : 'The page that drives this run decides. You may abort it.';
+    const who = this.driver === 'program' ? 'The program that drives this run' : 'The page that drives this run';
+    return `${who} decides. You may abort the run, stop the command, or end the session.`;
   }
 
   /** Takes the pending decision of `kind` if it can be answered now. */
@@ -421,17 +442,23 @@ class RunSession {
     }, ANSWER_DELAY_MS);
   }
 
-  /** The session is over, for whatever reason. Idempotent. */
+  /**
+   * The session is over, for whatever reason (the server said so, the socket
+   * closed, this page closed it): nothing it asked stays open. Idempotent.
+   */
   private end(reason: string | null): void {
     if (this.phase === 'ended') return;
     this.phase = 'ended';
     this.pending = null;
+    this.shownStep = null;
+    // The dialog is this session's whether or not it is still shown.
+    this.stopAskingSecret();
     if (current !== this) return;
     hideDecisionBars();
     tts.stop();
     if (reason) {
       addLogEntry({ timestamp: new Date().toISOString(), level: 'warn', message: `Session ended: ${reason}` });
-      showFinishButton();
+      showSessionEnded();
     }
   }
 
@@ -479,17 +506,16 @@ class RunSession {
         break;
 
       case 'disconnected':
-        this.stopAskingSecret();
         this.end(msg.reason);
         break;
 
       case 'state-update':
         renderState(msg.state);
-        // A run started after this page came to watch: its list is named in the status.
-        if (this.watching && !this.list) {
-          void api<SessionStatus>('GET', '/api/session').then(({ session }) => {
-            // The session may have ended, and another begun, meanwhile.
-            if (current !== this || session?.id !== this.sessionId || !session.list) return;
+        // A run started after this page came to watch: the session it watches names its list.
+        if (this.watching && !this.list && this.sessionId !== null) {
+          const id = this.sessionId;
+          void api<SessionEvents>('GET', `/api/sessions/${id}/events?after=${Number.MAX_SAFE_INTEGER}`).then(({ session }) => {
+            if (current !== this || !session.list) return;
             this.list = session.list;
             this.showWatchedTitle();
           }).catch(() => {});
@@ -591,9 +617,17 @@ function watchForGesture(session: RunSession, step: StepId): void {
   });
 }
 
+/** The run is over: Finish leaves. A session still open may still be ended, or its command stopped. */
 function showFinishButton(): void {
   btnFinish.classList.remove('hidden');
   btnAbort.classList.add('hidden');
+}
+
+/** The session is over: nothing is left to stop. */
+function showSessionEnded(): void {
+  showFinishButton();
+  btnStopCommand.classList.add('hidden');
+  btnEndSession.classList.add('hidden');
 }
 
 // --- UI Updates ---
@@ -759,21 +793,33 @@ function setDecisionButtonsEnabled(enabled: boolean): void {
   for (const button of [btnConfirm, btnSkip, btnMarkCompleted, btnMarkFailed]) button.disabled = !enabled;
 }
 
+/**
+ * Adds `entry` to the log pane, a row per line: output that goes on with a
+ * line a chunk left open is added to that line's row (shared/transcript.ts).
+ */
 function addLogEntry(entry: LogEntry): void {
   logEntries.push(entry);
   btnDownloadLog.disabled = false;
 
-  const div = document.createElement('div');
-  div.className = `log-entry level-${entry.level}`;
+  const { continued, added } = logLines.push(entry);
+  if (continued) {
+    const text = logRows.get(continued);
+    if (text) text.data = continued.text;
+  }
+  for (const line of added) {
+    const div = document.createElement('div');
+    div.className = `log-entry level-${line.level}`;
 
-  const time = document.createElement('span');
-  time.className = 'log-time';
-  const d = new Date(entry.timestamp);
-  time.textContent = `${d.toLocaleTimeString()}`;
-  div.appendChild(time);
+    const time = document.createElement('span');
+    time.className = 'log-time';
+    time.textContent = new Date(line.timestamp).toLocaleTimeString();
+    div.appendChild(time);
 
-  div.appendChild(document.createTextNode(entry.message));
-  logList.appendChild(div);
+    const text = document.createTextNode(line.text);
+    div.appendChild(text);
+    logRows.set(line, text);
+    logList.appendChild(div);
+  }
   while (logList.childElementCount > MAX_LOG_ROWS) logList.firstElementChild!.remove();
   logList.scrollTop = logList.scrollHeight;
 }
@@ -806,7 +852,7 @@ function renderCommandPreview(container: HTMLElement, commands: ParsedCommand[])
 
 /** Says, on the lists screen, which session is open, for this page to watch. */
 async function refreshSessionBanner(): Promise<void> {
-  const { session } = await api<SessionStatus>('GET', '/api/session');
+  const { session } = await api<CurrentSession>('GET', '/api/session');
   const open = session !== null && session.phase !== 'ended' && currentScreen === 'lists';
   sessionBanner.classList.toggle('hidden', !open);
   if (!open) return;
@@ -1123,12 +1169,22 @@ function startWatching(): void {
   current = new RunSession({ kind: 'watch' });
 }
 
-/** The execution screen, emptied of the last session. */
+/**
+ * The execution screen, emptied of the last session: every pane that shows
+ * one (the list of commands, the log, the decision, the terminal) starts
+ * empty, whichever session comes next and however the last one ended.
+ */
 function openExecutionScreen(skin: string): void {
   logEntries.length = 0;
+  logLines = new LineJoiner();
+  logRows = new WeakMap();
   logList.innerHTML = '';
   btnDownloadLog.disabled = true;
+  commandListEl.innerHTML = '';
   hideDecisionBars();
+  tts.stop();
+  if (passwordDialog.open) passwordDialog.close();
+  terminal?.reset();
 
   terminalContainer.dataset.skin = skin;
   initTerminal();
@@ -1196,15 +1252,25 @@ function setupEventListeners(): void {
   // Run
   btnRun.addEventListener('click', () => openConnectionSelectDialog());
 
-  // Abort
+  // Abort Run
   btnAbort.addEventListener('click', () => {
-    if (confirm('Abort the run?')) {
+    if (confirm('Abort the run? Nothing more is typed; a command already running goes on.')) {
       const watching = current?.watching ?? false;
       current?.abort();
       // A page that watches only asks: the run's end, or the session's,
       // shows Finish once the server has done it.
       if (!watching) showFinishButton();
     }
+  });
+
+  // Stop Command
+  btnStopCommand.addEventListener('click', () => {
+    if (confirm('Send Ctrl-C to the command that runs?')) current?.interrupt();
+  });
+
+  // End Session
+  btnEndSession.addEventListener('click', () => {
+    if (confirm('End the session? The shell is closed, for whoever drives it too.')) current?.endSession();
   });
 
   // Finish
@@ -1301,8 +1367,8 @@ function setupEventListeners(): void {
 
   // Download log
   btnDownloadLog.addEventListener('click', () => {
-    const text = logEntries
-      .map((e) => `[${e.timestamp}] [${e.level.toUpperCase()}] ${e.message}`)
+    const text = linesOf(logEntries)
+      .map((l) => `[${l.timestamp}] [${l.level.toUpperCase()}] ${l.text}`)
       .join('\n');
     const blob = new Blob([text], { type: 'text/plain' });
     const url = URL.createObjectURL(blob);

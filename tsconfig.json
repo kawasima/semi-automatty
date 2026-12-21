@@ -2,6 +2,8 @@
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
     "noEmit": true,
+    // scripts/semi runs as Node strips its types, and Node imports a file by its own name.
+    "allowImportingTsExtensions": true,
     "declaration": false,
     "types": ["node"]
   },

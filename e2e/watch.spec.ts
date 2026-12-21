@@ -1,10 +1,12 @@
-import { expect, type APIRequestContext, type Page } from '@playwright/test';
-import { test, createList, createLocalConnection, runList, awaitingApproval, confirmBar, confirmCommand, commandItem, logList, type Named } from './support/app.js';
-import type { Entry, SessionStatus } from '../shared/protocol.js';
+import { expect, type APIRequestContext, type Page, type WebSocketRoute } from '@playwright/test';
+import { test, createList, createLocalConnection, createSshConnection, runList, awaitingApproval, confirmBar, confirmCommand, commandItem, logList, type Named } from './support/app.js';
+import { startTestSshServer } from '../server/src/__tests__/support/test-ssh-server.js';
+import type { SessionEvents, SessionView } from '../shared/protocol.js';
 
 // A page that watches a session: one a program drives, and one another page
 // drives. It is shown each decision, answers only a password while a program
-// drives, and may abort the run.
+// drives, and may abort the run, stop the command that runs, or end the
+// session.
 
 const COMMANDS = ['# step one', 'echo ok-$((40+2))', 'echo two-$((1+1))'].join('\n');
 const SECRET = 'typed-by-a-person';
@@ -12,24 +14,29 @@ const SECRET = 'typed-by-a-person';
 /** A program on the HTTP API, as scripts/semi is. */
 class Program {
   private token = '';
+  private session = '';
 
   constructor(private readonly request: APIRequestContext) {}
 
   async start(connection: Named, list: Named): Promise<void> {
     const res = await this.request.post('/api/session', { data: { connection: connection.id, list: list.id } });
     expect(res.status()).toBe(201);
-    this.token = (await res.json()).token;
+    ({ token: this.token, session: this.session } = await res.json());
   }
 
-  async status(): Promise<SessionStatus> {
-    return (await this.request.get('/api/session')).json();
+  private async events(after: number): Promise<SessionEvents> {
+    return (await this.request.get(`/api/sessions/${this.session}/events?after=${after}`)).json();
+  }
+
+  async status(): Promise<SessionView> {
+    return (await this.events(Number.MAX_SAFE_INTEGER)).session;
   }
 
   /** The step of the decision the run waits for, once it waits for one. */
   async pendingStep(type: 'prompt-confirm' | 'prompt-password'): Promise<number> {
     let step = 0;
     await expect.poll(async () => {
-      const pending = (await this.status()).session?.pending;
+      const pending = (await this.status()).pending;
       step = pending?.type === type ? pending.step : 0;
       return step;
     }).toBeGreaterThan(0);
@@ -42,8 +49,7 @@ class Program {
   }
 
   async said(): Promise<string> {
-    const { entries } = await (await this.request.get('/api/session/messages?after=0')).json() as { entries: Entry[] };
-    return JSON.stringify(entries);
+    return JSON.stringify((await this.events(0)).events);
   }
 
   async end(): Promise<void> {
@@ -53,8 +59,19 @@ class Program {
 
 async function watch(page: Page): Promise<void> {
   await page.goto('/');
-  await expect(page.locator('#session-banner')).toContainText('A program is running');
+  await watchFromLists(page, 'A program is running');
+}
+
+/** Watches from the lists screen the page is on, without loading it again. */
+async function watchFromLists(page: Page, banner: string): Promise<void> {
+  await expect(page.locator('#session-banner')).toContainText(banner);
   await page.click('#btn-watch');
+}
+
+/** Clicks `button` and accepts the confirmation it asks for. */
+async function clickConfirmed(page: Page, button: string): Promise<void> {
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.click(button);
 }
 
 test('a page watches a run a program drives, and may abort it', async ({ page, request }) => {
@@ -65,7 +82,7 @@ test('a page watches a run a program drives, and may abort it', async ({ page, r
     await watch(page);
 
     await expect(confirmCommand(page)).toHaveText('$ echo ok-$((40+2))');
-    await expect(confirmBar(page).locator('.decision-owner')).toHaveText('The program that drives this run decides. You may abort it.');
+    await expect(confirmBar(page).locator('.decision-owner')).toHaveText('The program that drives this run decides. You may abort the run, stop the command, or end the session.');
     await expect(page.locator('#btn-confirm')).toBeHidden();
 
     expect(await program.answer({ type: 'confirm', step: first })).toBe(200);
@@ -73,10 +90,36 @@ test('a page watches a run a program drives, and may abort it', async ({ page, r
     await expect(commandItem(page, 'echo ok-')).toHaveClass(/status-completed/);
     await expect(confirmCommand(page)).toHaveText('$ echo two-$((1+1))');
 
-    page.once('dialog', (dialog) => dialog.accept());
-    await page.click('#btn-abort');
-    await expect.poll(async () => (await program.status()).session?.run?.phase).toBe('aborted');
+    await clickConfirmed(page, '#btn-abort');
+    await expect.poll(async () => (await program.status()).run?.phase).toBe('aborted');
     await expect(confirmBar(page)).toBeHidden();
+    // The shell is still open: the session may still be ended.
+    expect((await program.status()).phase).toBe('open');
+    await expect(page.locator('#btn-end-session')).toBeVisible();
+  } finally {
+    await program.end();
+  }
+});
+
+test('a page that watches stops the command that runs, then ends the session', async ({ page, request }) => {
+  const program = new Program(request);
+  await program.start(await createLocalConnection(request), await createList(request, 'sleep 30 && echo never-$((2+2))\necho next'));
+  try {
+    await watch(page);
+    expect(await program.answer({ type: 'confirm', step: await program.pendingStep('prompt-confirm') })).toBe(200);
+    await expect(commandItem(page, 'sleep 30')).toHaveClass(/status-executing/);
+
+    await clickConfirmed(page, '#btn-stop-command');
+    await expect(logList(page)).toContainText('Sent Ctrl-C to the running command (line 1)');
+    await expect(commandItem(page, 'sleep 30')).not.toHaveClass(/status-executing/);
+    await expect(logList(page)).not.toContainText('never-4');
+
+    await clickConfirmed(page, '#btn-end-session');
+    await expect(logList(page)).toContainText('Session ended: Ended by a person who watched it');
+    await expect.poll(async () => (await program.status()).phase).toBe('ended');
+    await expect(page.locator('#btn-finish')).toBeVisible();
+    await expect(page.locator('#btn-stop-command')).toBeHidden();
+    await expect(page.locator('#btn-end-session')).toBeHidden();
   } finally {
     await program.end();
   }
@@ -129,5 +172,45 @@ test('a page watches a run another page drives, and is shown no button to answer
     await expect(logList(other)).toContainText('Session ended: Client disconnected');
   } finally {
     await other.close();
+  }
+});
+
+test('a page that watches the next session is shown nothing of the last, and the socket\'s end closes what it asked', async ({ page, request }) => {
+  const sshd = await startTestSshServer();
+  let socket: WebSocketRoute | null = null;
+  await page.routeWebSocket(/\/ws\/session$/, (ws) => {
+    socket = ws;
+    ws.connectToServer();
+  });
+  const first = new Program(request);
+  await first.start(await createLocalConnection(request), await createList(request, COMMANDS));
+  const second = new Program(request);
+  try {
+    await first.pendingStep('prompt-confirm');
+    await watch(page);
+    await expect(commandItem(page, 'echo ok-')).toBeVisible();
+    await first.end();
+    await expect(logList(page)).toContainText('Session ended');
+    await page.click('#btn-finish');
+
+    // The next session connects over SSH: nothing of its run exists yet,
+    // and it asks the page that watches for the connection's password.
+    await second.start(await createSshConnection(request, sshd), await createList(request, 'echo remote'));
+    // The same page, not loaded again: what it showed of the last session is still in it.
+    await watchFromLists(page, 'A program is connecting');
+    await expect(page.locator('#password-dialog')).toHaveAttribute('open', '');
+    await expect(page.locator('#command-list .cmd-item')).toHaveCount(0);
+    await expect(logList(page)).not.toContainText('ok-42');
+    await expect(logList(page)).not.toContainText('Session ended');
+
+    // The socket closes with the question open: the dialog goes with it.
+    await expect.poll(() => socket).not.toBeNull();
+    await socket!.close();
+    await expect(logList(page)).toContainText('Session ended: Connection to the server closed');
+    await expect(page.locator('#password-dialog')).not.toHaveAttribute('open', '');
+  } finally {
+    await second.end();
+    await first.end();
+    await sshd.close();
   }
 });

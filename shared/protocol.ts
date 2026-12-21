@@ -8,7 +8,8 @@ import type { ParsedCommand, SessionState, LogEntry, CommandOutcome, PromptKind 
 // its socket: control and terminal traffic share that socket and end
 // together. A program drives one through the HTTP API (/api/session) instead.
 // Any other page may watch the session (`watch`): it is shown what the
-// driver is shown, and may abort the run. Secrets, and the decisions that
+// driver is shown, answers no decision, and may stop as the driver may
+// (`abort`, `interrupt`, `end-session`). Secrets, and the decisions that
 // rest on them, are a person's: while a program drives, a password the run
 // asks for, the secret its connection needs and the trust of a host key are
 // answered by a page that watches; the HTTP API refuses them. Pages and
@@ -59,7 +60,12 @@ export type ClientMessage =
    * observe, or whose exit status was not 0 (prompt-exit-status).
    */
   | { type: 'resolve'; step: StepId; result: 'completed' | 'failed' }
+  /** Abort Run: the run types nothing more. A command already running goes on. */
   | { type: 'abort' }
+  /** Stop Command: Ctrl-C to the command that runs. The run observes what follows. */
+  | { type: 'interrupt' }
+  /** End Session: closes the shell; the session ends for whoever drives it too. */
+  | { type: 'end-session' }
   | { type: 'resize'; cols: number; rows: number }
   /**
    * Watches the current session. Answered with `watching` and what has
@@ -123,7 +129,7 @@ export type ServerMessage =
    * happened so far follows: the log, the run's state, the terminal, and the
    * decision or question it waits for, if any.
    */
-  | { type: 'watching'; session: number; driver: Driver; list: string; connected: boolean }
+  | { type: 'watching'; session: SessionId; driver: Driver; list: string; connected: boolean }
   | { type: 'connected' }
   /**
    * A page answered the question of the connection attempt (prompt-secret,
@@ -136,45 +142,64 @@ export type ServerMessage =
 /** A prompt that asks the operator for a decision. */
 export type Decision = Extract<ServerMessage, { type: 'prompt-confirm' | 'prompt-password' | 'prompt-unresolved' | 'prompt-exit-status' }>;
 
-// HTTP, at /api/session: what a program reads, and how it drives a session it
-// opened. Pages read the status too, to offer the session for watching.
+// HTTP, at /api/session and /api/sessions: what a program reads, and how it
+// drives a session it opened. Pages read the current session too, to offer
+// it for watching.
+//
+// A session keeps what happened in it as events, numbered from 1: every
+// message above except `state-update`, which is the state itself and is
+// never kept. A reader asks for the events after the last it read, and gets
+// them with the session's state as of the last of them, in one answer: what
+// it reports from the state never comes from a time other than the events it
+// has read. Session ids are unique across runs of the server: an id a
+// restarted server does not know is a session that is gone.
 
-/** GET /api/session: the current session, or the last one once it has ended. */
-export interface SessionStatus {
-  /** Names this run of the server: session ids and message numbers start again with another. */
-  server: string;
-  /** The number of the last message so far: read the messages after it. */
-  seq: number;
-  /** Whether the token the request carries (X-Semi-Automatty-Driver) drives this session, or drove it once it has ended. */
+/** Names a session, across runs of the server. */
+export type SessionId = string;
+
+/** A session, as of a point the answer that carries it names. */
+export interface SessionView {
+  id: SessionId;
+  driver: Driver;
+  /** The command list the run has loaded, once it has. */
+  list: string | null;
+  phase: 'connecting' | 'open' | 'ended';
+  /** What a connection attempt waits for from a person. */
+  waitingFor: { kind: 'host-key'; host: string; fingerprint: string } | { kind: 'secret'; what: 'password' | 'passphrase' } | null;
+  /** The run, once a list was loaded: as it ended, for a session that has. */
+  run: SessionState | null;
+  /** The decision the run waits for. A password is a person's to give. */
+  pending: Decision | null;
+  /** Why it ended, once it has. */
+  ended: string | null;
+  /** Whether the token the request carries (X-Semi-Automatty-Driver) drives it, or drove it. */
   yours: boolean;
-  session: {
-    id: number;
-    driver: Driver;
-    list: string | null;
-    phase: 'connecting' | 'open' | 'ended';
-    /** What a connection attempt waits for from a person. */
-    waitingFor: { kind: 'host-key'; host: string; fingerprint: string } | { kind: 'secret'; what: 'password' | 'passphrase' } | null;
-    run: SessionState | null;
-    /** The decision the run waits for. A password is a person's to give. */
-    pending: Decision | null;
-    /** Why it ended, once it has. */
-    ended: string | null;
-  } | null;
 }
 
-/** One message of session `session`, numbered across sessions (GET /api/session/messages). */
-export interface Entry {
+/** One thing that happened in a session: its `seq`-th. */
+export interface SessionEvent {
   seq: number;
-  session: number;
   message: ServerMessage;
 }
 
-/** GET /api/session/messages: the kept messages after the number asked for. */
-export interface Messages {
-  server: string;
-  /** The number of the last message so far. */
+/** GET /api/sessions/:id/events?after=N&wait=S */
+export interface SessionEvents {
+  /** The session, as of the last event below (as of `after`, when there is none). */
+  session: SessionView;
+  /** The number of the last event so far: ask for the events after it next. */
   seq: number;
-  /** The number of the oldest message kept: older ones are gone. */
+  /** The number of the oldest event kept: those before it are gone. */
   from: number;
-  entries: Entry[];
+  events: SessionEvent[];
+}
+
+/** GET /api/session: the session in the slot now, if any. */
+export interface CurrentSession {
+  session: SessionView | null;
+}
+
+/** POST /api/session: the session opened, and the token that names its driver. */
+export interface ProgramSession {
+  session: SessionId;
+  token: string;
 }

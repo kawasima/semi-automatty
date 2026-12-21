@@ -129,6 +129,8 @@ export function clientMessage(text: string): ClientMessage {
       return { type, secret: string(o, 'secret', {}) };
     case 'disconnect':
     case 'abort':
+    case 'interrupt':
+    case 'end-session':
     case 'watch':
       return { type };
     default:
@@ -142,8 +144,11 @@ export function programStartInput(body: unknown): { connection: number | 'local'
   return { connection: o.connection === 'local' ? 'local' : id(o.connection), list: id(o.list) };
 }
 
-/** POST /api/session/answer: what a program may send, as the page sends it. */
-export function programAnswerInput(body: unknown): Extract<ClientMessage, { type: 'confirm' | 'confirm-with-password' | 'skip' | 'resolve' | 'abort' }> {
+/**
+ * POST /api/session/answer: what a program may send, as the page sends it.
+ * A program ends its session with DELETE /api/session.
+ */
+export function programAnswerInput(body: unknown): Extract<ClientMessage, { type: 'confirm' | 'confirm-with-password' | 'skip' | 'resolve' | 'abort' | 'interrupt' }> {
   const msg = clientMessage(JSON.stringify(object(body, 'body')));
   switch (msg.type) {
     case 'confirm':
@@ -151,14 +156,23 @@ export function programAnswerInput(body: unknown): Extract<ClientMessage, { type
     case 'skip':
     case 'resolve':
     case 'abort':
+    case 'interrupt':
       return msg;
     default:
       throw new InvalidInput(`A program cannot send ${msg.type}`);
   }
 }
 
-/** GET /api/session/messages: after which message, and how long to wait for one (at most a minute). */
-export function messagesQuery(query: Record<string, unknown>): { after: number; waitMs: number } {
+/** A session id, as the server makes them (a UUID). */
+export function sessionId(value: unknown): string {
+  if (typeof value !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) {
+    throw new InvalidInput('Not a session id');
+  }
+  return value;
+}
+
+/** GET /api/sessions/:id/events: after which event, and how long to wait for one (at most a minute). */
+export function eventsQuery(query: Record<string, unknown>): { after: number; waitMs: number } {
   const n = (key: string, max: number) => {
     const v = query[key];
     if (v === undefined) return 0;

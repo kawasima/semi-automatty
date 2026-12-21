@@ -62,6 +62,13 @@ const CLEAR_LINE = '\x05\x15';
 
 type Timer = ReturnType<typeof setTimeout>;
 
+/**
+ * Why an operation was refused, or null if it was taken. A refusal is the
+ * answer to whoever asked, and changes nothing; what a taken operation leads
+ * to (a failed run among it) is the run's, and is logged and broadcast.
+ */
+export type Refusal = string | null;
+
 type RunState =
   | { kind: 'ready' }
   | { kind: 'awaiting-prompt'; timer: Timer }
@@ -145,20 +152,24 @@ export class CommandOrchestrator {
     this.shell.write(data);
   }
 
-  start(content: string): void {
-    if (this.state.kind !== 'ready') return this.reject('The run has already started');
+  /**
+   * Loads `content` and starts the run. Refused, with the run left as it was,
+   * once a run has started. A list the run cannot carry out is not refused:
+   * the run fails, and the log says why.
+   */
+  start(content: string): Refusal {
+    if (this.state.kind !== 'ready') return 'The run has already started';
     this.commands = parseCommandList(content);
     this.statuses = this.commands.map(() => 'pending');
     this.outcomes = this.commands.map(() => undefined);
     this.owners = ownersOf(this.commands);
     this.currentIndex = 0;
 
-    const refusal = this.refusal();
-    if (refusal) {
-      this.logger.log('error', refusal);
-      this.reject(refusal);
+    const failure = this.refusal();
+    if (failure) {
+      this.logger.log('error', failure);
       this.finish('failed');
-      return;
+      return null;
     }
     const count = this.commands.filter((c) => c.type === 'command').length;
     this.logger.log('info', `Loaded ${count} commands`);
@@ -167,59 +178,66 @@ export class CommandOrchestrator {
     this.broadcastState();
     // The prompt may already be on screen.
     this.onOutputQuiet();
+    return null;
   }
 
-  confirm(step: StepId): void {
+  confirm(step: StepId): Refusal {
     const s = this.state;
-    if (s.kind !== 'awaiting-approval' || s.step !== step) return this.rejectStep(step);
+    if (s.kind !== 'awaiting-approval' || s.step !== step) return this.notPending(step);
     this.logger.log('info', `Executing: ${this.commands[s.index].content}`);
     this.shell.write('\n');
     this.watch(s.index);
+    return null;
   }
 
-  confirmPassword(step: StepId, password: string): void {
+  /**
+   * Sends the password step `step` asks for. Refused if the command no
+   * longer asks for it; that also withdraws the question.
+   */
+  confirmPassword(step: StepId, password: string): Refusal {
     const s = this.state;
-    if (s.kind !== 'awaiting-password' || s.step !== step) return this.rejectStep(step);
+    if (s.kind !== 'awaiting-password' || s.step !== step) return this.notPending(step);
     // Checked again at the moment of sending: output may have arrived since.
     if (!this.detector.atPrompt('password-prompt')) {
-      this.reject(`Did not send the password for step ${step}: the command is no longer asking for it`);
       this.expirePassword(s);
-      return;
+      return `Did not send the password for step ${step}: the command is no longer asking for it`;
     }
     this.shell.write(`${password}\n`);
     this.statuses[s.index] = 'completed';
     this.logger.log('command', `Sent the password (line ${this.commands[s.index].lineNumber})`);
     this.watch(s.command);
+    return null;
   }
 
-  skip(step: StepId): void {
+  skip(step: StepId): Refusal {
     const s = this.state;
     if (s.kind === 'awaiting-password' && s.step === step) {
       this.statuses[s.index] = 'skipped';
       this.logger.log('warn', `Skipped the password (line ${this.commands[s.index].lineNumber}); the command may still be waiting for input`);
       this.watch(s.command);
-      return;
+      return null;
     }
-    if (s.kind !== 'awaiting-approval' || s.step !== step) return this.rejectStep(step);
+    if (s.kind !== 'awaiting-approval' || s.step !== step) return this.notPending(step);
     this.shell.write(CLEAR_LINE);
     this.statuses[s.index] = 'skipped';
     this.skipInputs(s.index, 'its command was skipped');
     this.logger.log('info', `Skipped: ${this.commands[s.index].content} (line ${this.commands[s.index].lineNumber})`);
     this.currentIndex = s.index + 1;
     this.advance();
+    return null;
   }
 
   /**
    * The operator's decision when the end of a step could not be observed, or
    * when it did not exit 0.
    */
-  resolve(step: StepId, result: 'completed' | 'failed'): void {
+  resolve(step: StepId, result: 'completed' | 'failed'): Refusal {
     const s = this.state;
     if (s.kind === 'awaiting-exit-decision' && s.step === step) {
       this.complete(s.index, { result, basis: 'operator', exitStatus: s.exitStatus });
-      return;
+      return null;
     }
-    if (s.kind !== 'unresolved' || s.step !== step) return this.rejectStep(step);
+    if (s.kind !== 'unresolved' || s.step !== step) return this.notPending(step);
     if (s.index === null) {
       if (result === 'completed') {
         this.logger.log('info', 'Operator confirmed the shell is ready');
@@ -228,17 +246,42 @@ export class CommandOrchestrator {
         this.logger.log('error', 'Operator stopped the run: no shell prompt');
         this.finish('failed');
       }
-      return;
+      return null;
     }
     this.complete(s.index, { result, basis: 'operator' });
+    return null;
   }
 
+  /**
+   * Abort Run: types nothing more. A command already running goes on: Stop
+   * Command (`interrupt`) asks it to stop.
+   */
   abort(): void {
     const s = this.state;
     if (s.kind === 'finished') return;
     if (s.kind === 'awaiting-approval') this.shell.write(CLEAR_LINE);
     this.logger.log('warn', 'Run aborted by the operator');
     this.finish('aborted');
+  }
+
+  /**
+   * Stop Command: sends Ctrl-C, which asks the foreground command to stop;
+   * the shell decides what it does. The run goes on observing as for any
+   * output: the prompt that comes back, and its exit status, end the command.
+   * Refused while a typed command awaits approval (Ctrl-C would erase it
+   * behind the run's back: Skip does that) and while the run waits for a
+   * decision on a command that has returned to the prompt. Taken otherwise,
+   * after the run is over too: a command Abort Run left running is stopped so.
+   */
+  interrupt(): Refusal {
+    const s = this.state;
+    if (s.kind === 'awaiting-approval') return 'No command is running: the typed command awaits approval (Skip erases it)';
+    if (s.kind === 'awaiting-exit-decision') return 'No command is running: the shell is at its prompt';
+    // What the run knows runs: a command it is watching. Otherwise the shell's foreground, whatever it is.
+    const index = s.kind === 'executing' ? s.index : s.kind === 'awaiting-password' ? s.command : null;
+    this.logger.log('warn', index === null ? 'Sent Ctrl-C to the shell' : `Sent Ctrl-C to the running command (line ${this.commands[index].lineNumber})`);
+    this.shell.write('\x03');
+    return null;
   }
 
   /** Stops all timers; the session is over. */
@@ -514,14 +557,10 @@ export class CommandOrchestrator {
     if (s.kind === 'awaiting-prompt' || s.kind === 'executing') clearTimeout(s.timer);
   }
 
-  private rejectStep(step: StepId): void {
+  private notPending(step: StepId): string {
     const s = this.state;
     const pending = 'step' in s ? `step ${s.step} is pending` : 'nothing is pending';
-    this.reject(`Ignored an answer for step ${step}: ${pending}`);
-  }
-
-  private reject(message: string): void {
-    this.sendControl({ type: 'error', message });
+    return `Ignored an answer for step ${step}: ${pending}`;
   }
 
   /** The run as `state-update` reports it. */
