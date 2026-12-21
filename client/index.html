@@ -40,6 +40,10 @@
   <!-- Screen: List management -->
   <main id="list-screen">
     <div id="lists-view">
+      <div id="session-banner" class="hidden">
+        <span id="session-banner-text"></span>
+        <button id="btn-watch" type="button">Watch</button>
+      </div>
       <div id="lists-container"></div>
     </div>
     <div id="detail-view" class="hidden">
@@ -69,6 +73,7 @@
           <button id="btn-confirm" type="button">OK (Enter)</button>
           <button id="btn-skip" type="button">Skip (S)</button>
         </div>
+        <div class="decision-owner"></div>
       </div>
       <div id="unresolved-bar" class="hidden">
         <div id="unresolved-message"></div>
@@ -76,6 +81,7 @@
           <button id="btn-mark-completed" type="button">Mark completed</button>
           <button id="btn-mark-failed" type="button">Mark failed</button>
         </div>
+        <div class="decision-owner"></div>
       </div>
     </section>
 

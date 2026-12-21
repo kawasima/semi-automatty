@@ -112,6 +112,8 @@ export function clientMessage(text: string): ClientMessage {
       };
     case 'trust-host-key':
       return { type, fingerprint: string(o, 'fingerprint', { nonEmpty: true }) };
+    case 'decline':
+      return { type, fingerprint: o.fingerprint === null ? null : string(o, 'fingerprint', { nonEmpty: true }) };
     case 'start':
       return { type, listId: id(o.listId) };
     case 'confirm':
@@ -123,12 +125,47 @@ export function clientMessage(text: string): ClientMessage {
       return { type, step: step(), result: oneOf(o, 'result', ['completed', 'failed'] as const) };
     case 'resize':
       return { type, cols: integer(o, 'cols', 1, 1000), rows: integer(o, 'rows', 1, 1000) };
+    case 'give-secret':
+      return { type, secret: string(o, 'secret', {}) };
     case 'disconnect':
     case 'abort':
+    case 'watch':
       return { type };
     default:
       throw new InvalidInput(`Unknown message type: ${String(type)}`);
   }
+}
+
+/** POST /api/session: the connection to open and the list to run on it. */
+export function programStartInput(body: unknown): { connection: number | 'local'; list: number } {
+  const o = object(body, 'body');
+  return { connection: o.connection === 'local' ? 'local' : id(o.connection), list: id(o.list) };
+}
+
+/** POST /api/session/answer: what a program may send, as the page sends it. */
+export function programAnswerInput(body: unknown): Extract<ClientMessage, { type: 'confirm' | 'confirm-with-password' | 'skip' | 'resolve' | 'abort' }> {
+  const msg = clientMessage(JSON.stringify(object(body, 'body')));
+  switch (msg.type) {
+    case 'confirm':
+    case 'confirm-with-password':
+    case 'skip':
+    case 'resolve':
+    case 'abort':
+      return msg;
+    default:
+      throw new InvalidInput(`A program cannot send ${msg.type}`);
+  }
+}
+
+/** GET /api/session/messages: after which message, and how long to wait for one (at most a minute). */
+export function messagesQuery(query: Record<string, unknown>): { after: number; waitMs: number } {
+  const n = (key: string, max: number) => {
+    const v = query[key];
+    if (v === undefined) return 0;
+    if (typeof v !== 'string' || !/^\d+$/.test(v)) throw new InvalidInput(`${key} must be a whole number`);
+    return integer({ [key]: Number(v) }, key, 0, max);
+  };
+  return { after: n('after', Number.MAX_SAFE_INTEGER), waitMs: n('wait', 60) * 1000 };
 }
 
 /** Host names the server answers to: it listens on loopback only (see config.ts). */

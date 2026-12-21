@@ -1,6 +1,6 @@
 import { DIRECTIVES, type ParsedCommand, type CommandStatus, type CommandOutcome, type PromptKind, type SessionPhase, type SessionState } from '../../shared/types.js';
 import type { ExitStatusReader } from './exit-status.js';
-import type { ServerMessage, StepId } from '../../shared/protocol.js';
+import type { Decision, ServerMessage, StepId } from '../../shared/protocol.js';
 import { parseCommandList } from '../../shared/command-parser.js';
 import type { ShellProvider } from './shell-provider.js';
 import type { PromptDetector } from './prompt-detector.js';
@@ -66,12 +66,12 @@ type RunState =
   | { kind: 'ready' }
   | { kind: 'awaiting-prompt'; timer: Timer }
   /** A command typed on the line, waiting for approval. */
-  | { kind: 'awaiting-approval'; step: StepId; index: number }
+  | { kind: 'awaiting-approval'; step: StepId; index: number; comments: string[] }
   /** `command` asked for a password; `index` is the password line that answers it. */
   | { kind: 'awaiting-password'; step: StepId; index: number; command: number }
   | { kind: 'executing'; index: number; timer: Timer }
   /** No prompt was seen in time. `index` is null while waiting for the first prompt. */
-  | { kind: 'unresolved'; step: StepId; index: number | null }
+  | { kind: 'unresolved'; step: StepId; index: number | null; expecting: PromptKind }
   /** Command `index` ended with `exitStatus` other than 0, or null for no report. */
   | { kind: 'awaiting-exit-decision'; step: StepId; index: number; exitStatus: number | null }
   | { kind: 'finished'; phase: 'completed' | 'failed' | 'aborted' };
@@ -315,9 +315,9 @@ export class CommandOrchestrator {
         ? 'the shell did not report an exit status before its prompt (its startup files may have removed the hook, the shell may be a bash older than 5.1, or the prompt is not that shell\'s)'
         : 'this connection\'s shell does not report them (a local fish, bash 5.1 or later, or zsh does)';
       if (required) {
-        const refusal = `Line ${required.lineNumber}: this list requires exit statuses, and ${why}`;
-        this.logger.log('error', refusal);
-        this.reject(refusal);
+        // The run fails here, after an answer or a prompt it waited for: no
+        // request is refused, so the reason is logged and not sent as an error.
+        this.logger.log('error', `Line ${required.lineNumber}: this list requires exit statuses, and ${why}`);
         this.finish('failed');
         return;
       }
@@ -351,7 +351,7 @@ export class CommandOrchestrator {
         ? `The prompt returned without an exit status (line ${line}): the operator decides how it ended`
         : `Exited with status ${exitStatus} (line ${line}): the run waits for the operator`,
     );
-    this.sendControl({ type: 'prompt-exit-status', step, index, exitStatus });
+    this.ask();
     this.broadcastState();
   }
 
@@ -385,7 +385,7 @@ export class CommandOrchestrator {
     this.statuses[command] = 'executing';
     this.statuses[index] = 'confirming';
     this.state = { kind: 'awaiting-password', step, index, command };
-    this.sendControl({ type: 'prompt-password', step, command: this.commands[index], comments: this.commentsBefore(index) });
+    this.ask();
     this.logger.log('info', `The command asks for a password (line ${this.commands[index].lineNumber})`);
     this.broadcastState();
   }
@@ -400,9 +400,9 @@ export class CommandOrchestrator {
       (index === null && s.kind === 'awaiting-prompt') || (s.kind === 'executing' && s.index === index);
     if (!stillWaiting) return;
     const step = ++this.lastStep;
-    this.state = { kind: 'unresolved', step, index };
-    const seconds = this.promptTimeoutMs / 1000;
     const expecting = index === null ? 'shell-prompt' : this.expecting(index);
+    this.state = { kind: 'unresolved', step, index, expecting };
+    const seconds = this.promptTimeoutMs / 1000;
     if (index === null) {
       this.logger.log('warn', `No shell prompt detected within ${seconds} s. Check the prompt pattern.`);
     } else {
@@ -410,7 +410,7 @@ export class CommandOrchestrator {
       const what = expecting === 'password-prompt' ? 'password or shell prompt' : 'prompt';
       this.logger.log('warn', `No ${what} within ${seconds} s after: ${this.commands[index].content}. It may still be running.`);
     }
-    this.sendControl({ type: 'prompt-unresolved', step, index, expecting, waitedMs: this.promptTimeoutMs });
+    this.ask();
     this.broadcastState();
   }
 
@@ -472,8 +472,8 @@ export class CommandOrchestrator {
       // Type the command without Enter, on an empty line, for the operator to review.
       this.shell.write(CLEAR_LINE + cmd.content);
       this.logger.log('command', `Typed: ${cmd.content}`);
-      this.state = { kind: 'awaiting-approval', step, index };
-      this.sendControl({ type: 'prompt-confirm', step, command: cmd, comments });
+      this.state = { kind: 'awaiting-approval', step, index, comments };
+      this.ask();
       this.logger.log('info', `Awaiting confirmation: ${cmd.content} (line ${cmd.lineNumber})`);
       this.broadcastState();
       return;
@@ -493,18 +493,13 @@ export class CommandOrchestrator {
 
   /** Why the list cannot be run here, or null if it can. */
   private refusal(): string | null {
-    for (const c of this.commands) {
-      if (c.type !== 'directive') continue;
-      if (!(DIRECTIVES as readonly string[]).includes(c.content)) {
-        return `Line ${c.lineNumber}: unknown directive #!${c.content} (known: ${DIRECTIVES.map((d) => `#!${d}`).join(', ')})`;
-      }
-      // Whether a shell set up to report them does is seen at its prompt (see begin).
-      if (c.content === 'require-exit-status' && !this.exitStatus) {
-        return `Line ${c.lineNumber}: this list requires exit statuses, and this connection's shell does not report them (a local fish, bash 5.1 or later, or zsh does)`;
-      }
+    const ofText = listRefusal(this.commands);
+    if (ofText) return ofText;
+    // Whether a shell set up to report them does is seen at its prompt (see begin).
+    const required = this.commands.find((c) => c.type === 'directive' && c.content === 'require-exit-status');
+    if (required && !this.exitStatus) {
+      return `Line ${required.lineNumber}: this list requires exit statuses, and this connection's shell does not report them (a local fish, bash 5.1 or later, or zsh does)`;
     }
-    const orphan = this.commands.find((c, i) => c.type === 'password' && this.owners[i] === null);
-    if (orphan) return `Line ${orphan.lineNumber}: ***** must follow the command that asks for the password`;
     return null;
   }
 
@@ -529,8 +524,9 @@ export class CommandOrchestrator {
     this.sendControl({ type: 'error', message });
   }
 
-  private broadcastState(): void {
-    const state: SessionState = {
+  /** The run as `state-update` reports it. */
+  snapshot(): SessionState {
+    return {
       phase: this.currentPhase,
       commands: this.commands.map((command, i) => ({
         command,
@@ -539,8 +535,39 @@ export class CommandOrchestrator {
       })),
       currentCommandIndex: this.currentIndex,
       accumulatedComments: this.accumulatedComments,
+      pendingStep: this.pendingDecision()?.step ?? null,
     };
-    this.sendControl({ type: 'state-update', state });
+  }
+
+  /**
+   * The decision the run waits for, as the prompt that asks it; null when it
+   * waits for none. The prompt sent when the decision is asked is this one,
+   * so a client that comes later is asked the same.
+   */
+  pendingDecision(): Decision | null {
+    const s = this.state;
+    switch (s.kind) {
+      case 'awaiting-approval':
+        return { type: 'prompt-confirm', step: s.step, command: this.commands[s.index], comments: s.comments };
+      case 'awaiting-password':
+        return { type: 'prompt-password', step: s.step, command: this.commands[s.index], asker: this.commands[s.command], comments: this.commentsBefore(s.index) };
+      case 'unresolved':
+        return { type: 'prompt-unresolved', step: s.step, index: s.index, expecting: s.expecting, waitedMs: this.promptTimeoutMs };
+      case 'awaiting-exit-decision':
+        return { type: 'prompt-exit-status', step: s.step, index: s.index, exitStatus: s.exitStatus };
+      default:
+        return null;
+    }
+  }
+
+  /** Asks the decision the run has just come to wait for. */
+  private ask(): void {
+    const decision = this.pendingDecision();
+    if (decision) this.sendControl(decision);
+  }
+
+  private broadcastState(): void {
+    this.sendControl({ type: 'state-update', state: this.snapshot() });
   }
 }
 
@@ -555,6 +582,22 @@ function describe(outcome: CommandOutcome): string {
       if (outcome.exitStatus === null) return 'no exit status reported; marked completed by the operator';
       return `exit status ${outcome.exitStatus}; marked completed by the operator`;
   }
+}
+
+/**
+ * Why a run refuses `commands` whatever the shell: an unknown directive, or
+ * a password line with no command above it. Null if it does not.
+ */
+export function listRefusal(commands: ParsedCommand[]): string | null {
+  for (const c of commands) {
+    if (c.type === 'directive' && !(DIRECTIVES as readonly string[]).includes(c.content)) {
+      return `Line ${c.lineNumber}: unknown directive #!${c.content} (known: ${DIRECTIVES.map((d) => `#!${d}`).join(', ')})`;
+    }
+  }
+  const owners = ownersOf(commands);
+  const orphan = commands.find((c, i) => c.type === 'password' && owners[i] === null);
+  if (orphan) return `Line ${orphan.lineNumber}: ***** must follow the command that asks for the password`;
+  return null;
 }
 
 /** For each password line, the nearest command above it (null if none). */

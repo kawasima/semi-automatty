@@ -306,7 +306,7 @@ describe('exit statuses from a real shell', () => {
     it.skipIf(skipMissing || reports)('says so, and refuses a list that requires them, when the shell does not report them', async () => {
       await openSession(connection());
       client.start(['#!require-exit-status', 'echo never-run'].join('\n'));
-      expect((await client.next('error')).message).toMatch(/requires exit statuses, and the shell did not report/);
+      expect((await client.next('log', (m) => m.entry.level === 'error')).entry.message).toMatch(/requires exit statuses, and the shell did not report/);
       await client.next('state-update', (m) => m.state.phase === 'failed');
       expect(client.loggedOutput()).not.toContain('never-run');
     });

@@ -9,7 +9,7 @@ client/          Frontend (Vite + Vanilla TypeScript)
 server/          Backend (Express + WebSocket + node-pty + ssh2)
 shared/          Shared by client and server (types.ts, protocol.ts, command-parser.ts)
 e2e/             Playwright end-to-end tests
-scripts/         Utility scripts
+scripts/         Utility scripts, and semi.ts (reads and drives a session over HTTP)
 data/            SQLite DB files (gitignored)
 ```
 
@@ -56,7 +56,9 @@ Tests never use `data/`: unit/integration tests and E2E use temporary data direc
 | `server/src/terminal-stream.ts` | The one reader of a shell's output: text for the log and prompt detection, OSC strings for the exit-status reader, whatever the chunk boundaries |
 | `server/src/exit-status.ts` | Reads those reports (this session's nonce only) from the output |
 | `shared/command-parser.ts` | Command list parsing, shared by the run (server) and the preview (client) |
-| `server/src/ws-handler.ts` | The `/ws/session` socket and session ownership (`none`/`connecting`/`open`) |
+| `server/src/ws-handler.ts` | The `/ws/session` socket of each page |
+| `server/src/session-hub.ts` | The session slot (`none`/`connecting`/`open`), its driver and watchers, who may answer what, the kept messages |
+| `scripts/semi.ts` | The command a program reads and drives a session with (`/api/session`) |
 | `server/src/local-shell.ts` | Local PTY shell |
 | `server/src/ssh-manager.ts` | SSH connection management |
 | `server/src/db.ts` | SQLite CRUD |
@@ -69,7 +71,7 @@ Tests never use `data/`: unit/integration tests and E2E use temporary data direc
 | `server/src/serve.ts` | Starts DB, HTTP and WebSocket (loaded after the runtime check) |
 | `server/src/runtime-check.ts` | Native module self-check |
 | `shared/types.ts` | Data type definitions |
-| `shared/protocol.ts` | WebSocket message type definitions |
+| `shared/protocol.ts` | WebSocket message type definitions, and the `/api/session` types |
 
 ## Command List Format
 
@@ -84,7 +86,11 @@ empty lines (ignored)
 ## Notes
 
 - `data/` may contain SSH private keys stored in plaintext. Gitignored but handle with care.
-- Single-session design (only one shell session at a time). One WebSocket (`/ws/session`) carries JSON control messages (text frames) and terminal data (binary frames). A session belongs to the socket that created it; a new connect replaces it (also while connecting) and closing that socket ends it
+- Single-session design (only one shell session at a time), with one driver (`session-hub.ts`). One WebSocket (`/ws/session`) per page carries JSON control messages (text frames) and terminal data (binary frames). A page's session belongs to the socket that created it, and closing that socket ends it. A program's session (`POST /api/session`) belongs to the token it was given, and ends with no connection: the program ends it, a page replaces it, its shell exits, or its attempt to connect ends (fails, is aborted by a watching page, or a person declines a question). A list or prompt pattern that is wrong whatever the shell is refused by the POST; what only the shell decides fails the run, and the log says why. A page's connect replaces either kind (also while connecting): a person may always take the shell. A program cannot open one while any session is open
+- Any other page may `watch` the session: it gets the log, the run's state, the recent terminal output and the pending decision, then everything the driver gets, and may only abort. A password, a connection's secret and a host key's trust are a person's: the driving page answers them, or, while a program drives, a watching page; `/api/session` refuses them. A password still goes to the command above its line, which a program that wrote the list chose and whose output it reads: the password bar names that command (`prompt-password.asker`) for the person to read. The refusal holds for a program that keeps to that API: pages and programs are told apart by how they connect, and a process of the same user can open the socket as a page (it could use the shell directly too). `decline` names the question it answers no to, so a dialog answered late on a second page is refused instead of ending the session the first answer opened
+- A refusal of a request (an `error` thrown by the hub or sent by the run while it handles that request) goes to the one who sent it alone, and is not kept. What the run logs or does about it (a refused list is also logged, and fails the run) is the session's, shown to everyone and kept
+- Messages are kept numbered, with their session, in memory (`GET /api/session/messages`), so a program reads why its session ended after another began. Nothing is written to disk
+- `scripts/semi.ts` is the command a program (an agent) uses: one HTTP request per operation, its driver token in a file only its user can read
 - The client names the connection and command list by id; the server loads them. Saved private keys are never returned by the API
 - Requests whose Origin is not the server's own, or whose Host is not this machine, get 403 (cross-site WebSocket hijacking, DNS rebinding)
 - An SSH host key other than the trusted one (none on first use) is shown to the operator; the connection waits until it is trusted

@@ -1,8 +1,9 @@
 import type { LogEntry } from '../../shared/types.js';
 
 /**
- * Timestamps log entries and hands them on. It keeps nothing: the session's
- * log lives in the browser, which shows it and offers it for download.
+ * Timestamps log entries and hands them on. It keeps nothing: SessionHub
+ * keeps the messages of every session, logs among them, in memory up to its
+ * limits, and nothing is written to disk.
  */
 export class Logger {
   constructor(private readonly onLog?: (entry: LogEntry) => void) {}

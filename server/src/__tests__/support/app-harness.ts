@@ -6,6 +6,7 @@ import { WebSocket } from 'ws';
 import type { ClientMessage, ServerMessage } from '../../../../shared/protocol.js';
 import { createApp } from '../../server.js';
 import { setupWebSocket } from '../../ws-handler.js';
+import { SessionHub } from '../../session-hub.js';
 import { initDB, closeDB, createConnection, createList } from '../../db.js';
 import type { ConnectionInput } from '../../../../shared/types.js';
 
@@ -21,17 +22,21 @@ export interface AppHarness {
  * 30 s). The output must be quiet for `quietMs` before a prompt is taken
  * (default 20 ms here: a test shell prints a few bytes at once).
  */
-export async function startApp(options: { promptTimeoutMs?: number; quietMs?: number } = {}): Promise<AppHarness> {
+/** Starts the app; on `port` to stand for a restart of one that listened there. */
+export async function startApp(options: { promptTimeoutMs?: number; quietMs?: number; port?: number } = {}): Promise<AppHarness> {
+  const { port: wanted = 0, ...hubOptions } = options;
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'semi-automatty-it-'));
   initDB(dataDir);
-  const server = http.createServer(createApp({ clientDistDir: dataDir }));
-  setupWebSocket(server, { quietMs: 20, ...options });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const hub = new SessionHub({ quietMs: 20, ...hubOptions });
+  const server = http.createServer(createApp({ clientDistDir: dataDir, hub }));
+  setupWebSocket(server, hub);
+  await new Promise<void>((resolve) => server.listen(wanted, '127.0.0.1', resolve));
   const { port } = server.address() as { port: number };
   return {
     baseUrl: `http://127.0.0.1:${port}`,
     wsUrl: `ws://127.0.0.1:${port}`,
     close: async () => {
+      hub.close();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       closeDB();

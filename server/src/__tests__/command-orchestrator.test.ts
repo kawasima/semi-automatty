@@ -34,7 +34,7 @@ function setup(promptPattern?: string, exitStatus: ExitStatusReader | null = nul
   const shell = createMockShell();
   const detector = new PromptDetector(promptPattern, QUIET_MS);
   const messages: ServerMessage[] = [];
-  const orchestrator = new CommandOrchestrator(shell, detector, (m) => messages.push(m), new Logger(), {
+  const orchestrator = new CommandOrchestrator(shell, detector, (m) => messages.push(m), new Logger((entry) => messages.push({ type: 'log', entry })), {
     promptTimeoutMs: TIMEOUT_MS,
     exitStatus,
   });
@@ -453,7 +453,10 @@ describe('CommandOrchestrator', () => {
       t.orchestrator.start('#!require-exit-status\ntrue');
       expect(t.orchestrator.currentPhase).toBe('running');
       t.output('$ ');
-      expect(t.of('error')[0].message).toMatch(/Line 1: this list requires exit statuses, and the shell did not report/);
+      // The run fails: no answer is refused, so nothing goes out as an error to whoever answered last.
+      expect(t.of('error')).toEqual([]);
+      expect(t.of('log').filter((m) => m.entry.level === 'error').map((m) => m.entry.message))
+        .toEqual([expect.stringMatching(/^Line 1: this list requires exit statuses, and the shell did not report/)]);
       expect(t.orchestrator.currentPhase).toBe('failed');
       expect(t.shell.typed()).toEqual([]);
     });
@@ -465,7 +468,8 @@ describe('CommandOrchestrator', () => {
       t.orchestrator.terminalInput(Buffer.from('exec sh\r'));
       t.orchestrator.start('#!require-exit-status\ntrue');
       t.output('exec sh\r\n$ ');
-      expect(t.of('error')[0].message).toMatch(/requires exit statuses/);
+      expect(t.of('log').some((m) => m.entry.level === 'error' && /requires exit statuses/.test(m.entry.message))).toBe(true);
+      expect(t.orchestrator.currentPhase).toBe('failed');
       expect(t.shell.typed()).toEqual([]);
     });
 

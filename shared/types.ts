@@ -67,6 +67,8 @@ export interface SessionState {
   commands: CommandState[];
   currentCommandIndex: number;
   accumulatedComments: string[];
+  /** The step of the decision the run waits for, or null when it waits for none. */
+  pendingStep: number | null;
 }
 
 export interface LogEntry {

@@ -1,13 +1,27 @@
 import type { ParsedCommand, SessionState, LogEntry, CommandOutcome, PromptKind } from './types.js';
 
-// One WebSocket per browser session, at /ws/session. Text frames carry the
-// JSON messages below; binary frames carry terminal data (shell output from
-// the server, keystrokes from the client). Control and terminal traffic share
-// one socket, so they share one owner and end together.
+// One WebSocket per browser page, at /ws/session. Text frames carry the JSON
+// messages below; binary frames carry terminal data (shell output from the
+// server, keystrokes from the client).
+//
+// A session has one driver. The browser page that opened it drives it over
+// its socket: control and terminal traffic share that socket and end
+// together. A program drives one through the HTTP API (/api/session) instead.
+// Any other page may watch the session (`watch`): it is shown what the
+// driver is shown, and may abort the run. Secrets, and the decisions that
+// rest on them, are a person's: while a program drives, a password the run
+// asks for, the secret its connection needs and the trust of a host key are
+// answered by a page that watches; the HTTP API refuses them. Pages and
+// programs are told apart by the way they connect, so this holds for a
+// program that keeps to the HTTP API: any process of the same user may open
+// this socket as a page.
 //
 // The client names what it wants by id; the server loads the connection and
 // the command list itself. Nothing the server runs or connects with comes
 // from a message, except the secrets the operator types.
+
+/** Who drives a session: the page that opened it, or a program through the HTTP API. */
+export type Driver = 'browser' | 'program';
 
 /**
  * Identifies one decision the server asked for (an approval, a password, or
@@ -27,6 +41,13 @@ export type ClientMessage =
   | { type: 'connect'; connection: number | 'local'; secret?: string }
   /** Trusts the host key the server asked about; the fingerprint names it. */
   | { type: 'trust-host-key'; fingerprint: string }
+  /**
+   * Answers no to a question of the connection attempt: the host key named
+   * (`fingerprint`), or the secret (`fingerprint` null). The attempt ends.
+   * Refused once that question is no longer asked, so a dialog left open on
+   * another page cannot end the session that the answer opened.
+   */
+  | { type: 'decline'; fingerprint: string | null }
   | { type: 'disconnect' }
   /** Loads the saved command list and starts the run. Valid once, after `connected`. */
   | { type: 'start'; listId: number }
@@ -39,7 +60,14 @@ export type ClientMessage =
    */
   | { type: 'resolve'; step: StepId; result: 'completed' | 'failed' }
   | { type: 'abort' }
-  | { type: 'resize'; cols: number; rows: number };
+  | { type: 'resize'; cols: number; rows: number }
+  /**
+   * Watches the current session. Answered with `watching` and what has
+   * happened in it, then everything that happens next.
+   */
+  | { type: 'watch' }
+  /** From a page that watches: the secret a program's connection waits for (prompt-secret). */
+  | { type: 'give-secret'; secret: string };
 
 // Server -> Client
 export type ServerMessage =
@@ -56,10 +84,11 @@ export type ServerMessage =
   | { type: 'prompt-confirm'; step: StepId; command: ParsedCommand; comments: string[] }
   /**
    * The running command asked for a password; `command` is the password line
-   * (*****) that answers it. `skip` sends nothing and keeps watching the
-   * command, which may still wait for input.
+   * (*****) that answers it, and `asker` the command the password goes to:
+   * the person who types it is shown what receives it. `skip` sends nothing
+   * and keeps watching the command, which may still wait for input.
    */
-  | { type: 'prompt-password'; step: StepId; command: ParsedCommand; comments: string[] }
+  | { type: 'prompt-password'; step: StepId; command: ParsedCommand; asker: ParsedCommand; comments: string[] }
   /**
    * The expected prompt was not seen within the timeout. `index` is the
    * command that may still be running, or null while waiting for the first
@@ -83,6 +112,69 @@ export type ServerMessage =
   /** `exitStatusesChecked`: whether the exit status of every command that ran was observed. */
   | { type: 'session-complete'; exitStatusesChecked: boolean }
   | { type: 'error'; message: string }
+  /**
+   * The connection a program opened needs the SSH password, or the private
+   * key's passphrase, and waits for a page that watches to give it.
+   */
+  | { type: 'prompt-secret'; what: 'password' | 'passphrase'; connection: string }
+  /**
+   * This socket now watches the session `driver` drives, running `list`
+   * (empty until a list is started), `connected` or still connecting. What
+   * happened so far follows: the log, the run's state, the terminal, and the
+   * decision or question it waits for, if any.
+   */
+  | { type: 'watching'; session: number; driver: Driver; list: string; connected: boolean }
   | { type: 'connected' }
+  /**
+   * A page answered the question of the connection attempt (prompt-secret,
+   * prompt-host-key): the other pages that were asked stop asking.
+   */
+  | { type: 'question-answered' }
   /** The session, or the attempt to open one, is over (including a failed connect). */
   | { type: 'disconnected'; reason: string };
+
+/** A prompt that asks the operator for a decision. */
+export type Decision = Extract<ServerMessage, { type: 'prompt-confirm' | 'prompt-password' | 'prompt-unresolved' | 'prompt-exit-status' }>;
+
+// HTTP, at /api/session: what a program reads, and how it drives a session it
+// opened. Pages read the status too, to offer the session for watching.
+
+/** GET /api/session: the current session, or the last one once it has ended. */
+export interface SessionStatus {
+  /** Names this run of the server: session ids and message numbers start again with another. */
+  server: string;
+  /** The number of the last message so far: read the messages after it. */
+  seq: number;
+  /** Whether the token the request carries (X-Semi-Automatty-Driver) drives this session, or drove it once it has ended. */
+  yours: boolean;
+  session: {
+    id: number;
+    driver: Driver;
+    list: string | null;
+    phase: 'connecting' | 'open' | 'ended';
+    /** What a connection attempt waits for from a person. */
+    waitingFor: { kind: 'host-key'; host: string; fingerprint: string } | { kind: 'secret'; what: 'password' | 'passphrase' } | null;
+    run: SessionState | null;
+    /** The decision the run waits for. A password is a person's to give. */
+    pending: Decision | null;
+    /** Why it ended, once it has. */
+    ended: string | null;
+  } | null;
+}
+
+/** One message of session `session`, numbered across sessions (GET /api/session/messages). */
+export interface Entry {
+  seq: number;
+  session: number;
+  message: ServerMessage;
+}
+
+/** GET /api/session/messages: the kept messages after the number asked for. */
+export interface Messages {
+  server: string;
+  /** The number of the last message so far. */
+  seq: number;
+  /** The number of the oldest message kept: older ones are gone. */
+  from: number;
+  entries: Entry[];
+}
